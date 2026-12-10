@@ -148,6 +148,20 @@ describe('DbWriter', () => {
     expect(readdirSync(dirname(path))).toEqual(['index.db']);
   });
 
+  it('builds FTS indexes for one-, two-, and three-character prefixes', () => {
+    const path = tempDbPath();
+    writeBatches(path, 1, 1);
+    const db = new Database(path, { readonly: true });
+    try {
+      const definition = db
+        .query<{ sql: string }, []>("SELECT sql FROM sqlite_schema WHERE name = 'codes_fts'")
+        .get();
+      expect(definition?.sql).toMatch(/prefix\s*=\s*'1 2 3'/);
+    } finally {
+      db.close();
+    }
+  });
+
   it('leaves no free pages behind after finalize()', () => {
     const path = tempDbPath();
     writeBatches(path, 4, 250);

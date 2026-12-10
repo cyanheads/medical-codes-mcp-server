@@ -10,8 +10,8 @@ import type { SystemId } from './types.js';
 
 /**
  * Full DDL for the bundled database. Run once by the build/fixture scripts.
- * `codes_fts` is an external-content FTS5 index over `codes` — triggers keep it
- * in sync on insert so the build script only writes `codes`.
+ * The writer inserts each code's descriptions into `codes_fts` alongside its
+ * `codes` row. Short prefix searches use dedicated FTS5 indexes.
  */
 export const SCHEMA_SQL = `
 CREATE TABLE codes (
@@ -36,7 +36,8 @@ CREATE VIRTUAL TABLE codes_fts USING fts5 (
   code UNINDEXED,
   short_desc,
   long_desc,
-  tokenize = 'unicode61'
+  tokenize = 'unicode61',
+  prefix = '1 2 3'
 );
 
 CREATE TABLE pcs_axes (
