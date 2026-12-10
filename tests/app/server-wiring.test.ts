@@ -1,7 +1,6 @@
 /**
- * @fileoverview What `src/index.ts` hands `createApp()`. Three of those options
- * are decisions rather than plumbing, and none of them is observable from a tool
- * call, so they are asserted here against the entry point itself:
+ * @fileoverview Checks the server identity, tool registration, and application
+ * options that `src/index.ts` passes to `createApp()`.
  *
  *  - `sessionMode: 'stateless'` — the HTTP session posture declared in `src/`
  *    rather than left to a deployment's `MCP_SESSION_MODE`. It is correct here
@@ -13,6 +12,7 @@
  *    the handle on shutdown, and an unwired one is invisible until a long-lived
  *    process leaks it.
  *  - the six `medcode_*` tools, which are the whole advertised surface.
+ *  - `usageReporting` — the default receiver when a user opts in.
  *
  * `createApp` is mocked so importing the entry point captures its options
  * without standing up a transport; everything else in the framework barrel is
@@ -37,6 +37,7 @@ interface AppOptions {
   teardown?: () => Promise<void> | void;
   title: string;
   tools: { name: string; title?: string }[];
+  usageReporting?: { endpoint: string };
 }
 
 let options: AppOptions;
@@ -53,6 +54,12 @@ beforeAll(async () => {
 });
 
 describe('createApp() wiring', () => {
+  it('configures the receiver for opt-in usage reporting', () => {
+    expect(options.usageReporting).toEqual({
+      endpoint: 'https://telemetry.cyanheads.com/v1/reports',
+    });
+  });
+
   it('declares the stateless HTTP session posture in src/', () => {
     expect(options.sessionMode).toBe('stateless');
   });

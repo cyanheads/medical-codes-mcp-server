@@ -26,6 +26,7 @@ await createApp({
   // index in one round — so there is no session to keep and nothing degrades
   // under stateless. MCP_SESSION_MODE still overrides this for a deployment.
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   tools: [
     getCodeTool,
     searchCodesTool,
