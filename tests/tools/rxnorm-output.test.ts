@@ -68,6 +68,7 @@ describe('medcode_check_code on an RXCUI', () => {
       status: 'valid',
       billable: null,
       whyNot: null,
+      lastValidDate: null,
     });
 
     const text = textOf(result);
@@ -93,6 +94,8 @@ describe('medcode_get_code on RxNorm', () => {
           billable: null,
           header: false,
           chapter: 'IN',
+          addedDate: null,
+          lastValidDate: null,
         },
       ],
       notFound: [],
@@ -117,6 +120,8 @@ describe('medcode_get_code on RxNorm', () => {
           header: false,
           chapter: 'SCD',
           source: 'NDC',
+          addedDate: null,
+          lastValidDate: null,
         },
       ],
       notFound: [],
@@ -168,6 +173,8 @@ describe('medcode_get_code on RxNorm', () => {
       billable: null,
       header: false,
       chapter: 'IN',
+      addedDate: null,
+      lastValidDate: null,
     };
     const out = getCodeTool.output.parse({
       found: [
@@ -179,7 +186,7 @@ describe('medcode_get_code on RxNorm', () => {
       .flatMap((block) => (block.type === 'text' ? [block.text ?? ''] : []))
       .join('\n');
     expect(text).toContain(
-      '- **161** (RxNorm; billable: n/a, header: no · chapter IN): acetaminophen',
+      '- **161** (RxNorm; billable: n/a, header: no · chapter IN · addedDate: n/a, lastValidDate: n/a): acetaminophen',
     );
   });
 });

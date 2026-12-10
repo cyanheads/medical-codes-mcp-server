@@ -1,10 +1,29 @@
 /**
- * @fileoverview Shared input-schema helpers for the medcode_* tools. Sits
+ * @fileoverview Shared schema helpers for the medcode_* tools. Sits
  * alongside _pagination.ts / _render.ts as the common tool-definition glue.
  * @module mcp-server/tools/definitions/_schema
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
+
+/** CMS HCPCS last-valid date as carried by the decode, search, and check tools. */
+export const lastValidDateSchema = z.iso
+  .date()
+  .nullable()
+  .describe(
+    'CMS HCPCS termination date, the last day the code may be used, in YYYY-MM-DD. Null when no date is on record or the system is outside HCPCS.',
+  );
+
+/** The two CMS HCPCS record dates carried by decoded or searched code rows. */
+export const hcpcsCodeDates = {
+  addedDate: z.iso
+    .date()
+    .nullable()
+    .describe(
+      'CMS HCPCS code added date in YYYY-MM-DD. Null when no date is on record or the system is outside HCPCS.',
+    ),
+  lastValidDate: lastValidDateSchema,
+};
 
 /**
  * A required string that must carry non-whitespace content. `.min(1)` alone lets a

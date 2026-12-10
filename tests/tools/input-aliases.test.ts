@@ -40,6 +40,37 @@ beforeAll(async () => {
 });
 
 describe('argument-key normalization', () => {
+  it('accepts code as a synonym for a batch of one', async () => {
+    const canonical = await callWithRawArgs(getCodeTool, { codes: ['A00.0'] });
+    const aliased = await callWithRawArgs(getCodeTool, { code: 'A00.0' });
+    expect(aliased.isError).toBeFalsy();
+    expect(aliased.structuredContent).toEqual(canonical.structuredContent);
+    expect(aliased.content).toEqual(canonical.content);
+  });
+
+  it.each([
+    [{ code: 'A00.0', codes: ['E11.9'] }, 'code'],
+    [{ code: ' ' }, 'codes'],
+    [{ code: 'A00.0', stray: true }, 'stray'],
+    [{ code: Array.from({ length: 51 }, () => 'A00.0') }, 'codes'],
+  ])('rejects invalid or conflicting aliased inputs %j', async (args, field) => {
+    const reply = await callWithRawArgs(getCodeTool, args);
+    expect(reply.isError).toBe(true);
+    expect(reply.structuredContent).toMatchObject({
+      error: {
+        code: -32602,
+        data: { reason: 'invalid_arguments' },
+        message: expect.stringContaining(field),
+      },
+    });
+    expect(reply.content).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          text: expect.stringContaining('invalid_arguments'),
+        }),
+      ]),
+    );
+  });
   it('applies a snake_case alias of a declared camelCase filter', async () => {
     const aliased = await callWithRawArgs(searchCodesTool, {
       query: 'cholera',
@@ -96,6 +127,22 @@ describe('argument-key normalization', () => {
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({
       error: { code: -32602, message: expect.stringContaining('billble_only') },
+    });
+  });
+
+  it('advertises the original batch input schema without the singular alias', () => {
+    const inputSchema = z.toJSONSchema(getCodeTool.input, { io: 'input' });
+    expect(Object.keys(inputSchema.properties ?? {})).toEqual([
+      'codes',
+      'system',
+      'includeHierarchy',
+    ]);
+    expect(inputSchema.required).toEqual(['codes']);
+    expect(inputSchema.properties?.codes).toMatchObject({
+      type: 'array',
+      minItems: 1,
+      maxItems: 50,
+      items: { type: 'string' },
     });
   });
 

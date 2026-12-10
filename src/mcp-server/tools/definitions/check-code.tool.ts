@@ -23,7 +23,7 @@ import {
 } from '@/services/code-index/echo.js';
 import { SYSTEM_IDS, SYSTEM_LABELS } from '@/services/code-index/types.js';
 import { literal } from './_render.js';
-import { nonBlankString } from './_schema.js';
+import { lastValidDateSchema, nonBlankString } from './_schema.js';
 
 const SOURCE_URL =
   'https://github.com/cyanheads/medical-codes-mcp-server/blob/main/src/mcp-server/tools/definitions/check-code.tool.ts';
@@ -67,6 +67,7 @@ export const checkCodeTool = tool('medcode_check_code', {
       .describe(
         'True only when status is valid_billable. Null when status is valid — the system has no billing concept.',
       ),
+    lastValidDate: lastValidDateSchema,
     whyNot: z
       .string()
       .nullable()
@@ -125,6 +126,7 @@ export const checkCodeTool = tool('medcode_check_code', {
       status: r.status,
       billable: r.status === 'valid' ? null : r.status === 'valid_billable',
       whyNot: r.whyNot ?? null,
+      lastValidDate: r.lastValidDate,
       ...(r.alsoIn?.length ? { alsoInSystems: r.alsoIn } : {}),
     };
   },
@@ -149,6 +151,7 @@ export const checkCodeTool = tool('medcode_check_code', {
       `## ${literal(result.code)} — ${label}`,
       `**Status:** ${verdict[result.status]}`,
       `**Billable:** ${billable}`,
+      `**lastValidDate:** ${result.lastValidDate ?? 'n/a'}`,
     ];
     if (result.whyNot) lines.push('', literal(result.whyNot));
     // The verdict is system-specific, so a text-only client must see that another

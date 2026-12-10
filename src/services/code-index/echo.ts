@@ -2,7 +2,7 @@
  * @fileoverview The bound on a caller's value as the tools echo it, and on the code
  * inputs they look up. No bundled code, RXCUI, NDC, or RxClass class ID is longer
  * than 13 characters, so a code input past {@link ECHO_MAX_CHARS} once trimmed is
- * never looked up, and every miss, notice, `notFound` or `deferred` row, and log
+ * never looked up, and every miss, notice, `notFound` row, and log
  * field carries at most that many characters of the value, whatever its length.
  * Lengths are Unicode code points, the unit JSON Schema's `maxLength` counts, so a
  * cut never splits a surrogate pair. The service's miss builders echo through here
@@ -87,10 +87,8 @@ export function quoteValue(value: string): string {
 
 /**
  * Why a value past the bound was not looked up, for a miss that echoes the value
- * beside it (a `notFound` row's `code`). It names neither the value nor its length:
- * a `deferred` row hands an overlong value back cut, and the cut value, re-sent,
- * must miss with this same entry, so the pages of a deferred batch add up to the
- * single answer.
+ * beside it (a `notFound` row's `code`). The reason stays the same if the caller
+ * resends the abbreviated value.
  */
 export function overlongReason(): string {
   return `Not looked up: longer than ${ECHO_MAX_CHARS} characters once trimmed, and no bundled code, RXCUI, NDC, or class ID is that long.`;

@@ -22,14 +22,7 @@ import type { MapDirection, SystemId } from '@/services/code-index/types.js';
 import { bundledRows, ensureBundledIndex } from '../helpers/bundled-index.ts';
 import { readCommonMark } from '../helpers/commonmark.ts';
 import { carriesPast64, echoSurfaces } from '../helpers/echo-bound.ts';
-import {
-  type GetCodeArgs,
-  type GetCodePage,
-  getCodePage,
-  REPLY_BUDGET_BYTES,
-  unbudgetedGetCode,
-  walkGetCode,
-} from '../helpers/get-code-pages.ts';
+import { type GetCodeArgs, getCodeIndividually, getCodePage } from '../helpers/get-code-pages.ts';
 
 interface CaughtError {
   data?: { reason?: string };
@@ -312,6 +305,33 @@ describe('system auto-detection against real overlaps', () => {
 });
 
 describe('real NDC format permutations', () => {
+  it('returns the product hierarchy whether decoded from its RXCUI or an NDC', async () => {
+    const hierarchy = { parent: null, children: [], childrenTruncated: false };
+    const direct = await runToolContract(getCodeTool, {
+      codes: ['861007'],
+      includeHierarchy: true,
+    });
+    const lookup = await runToolContract(getCodeTool, {
+      codes: ['0093-1048-01'],
+      includeHierarchy: true,
+    });
+    const plain = await runToolContract(getCodeTool, { codes: ['0093-1048-01'] });
+    expect(direct.structuredContent).toMatchObject({ found: [{ code: '861007', ...hierarchy }] });
+    expect(plain.structuredContent).toMatchObject({ found: [{ code: '861007', source: 'NDC' }] });
+    const [plainRow] = getCodeTool.output.parse(plain.structuredContent).found;
+    for (const key of Object.keys(hierarchy)) expect(plainRow).not.toHaveProperty(key);
+    expect(allText(plain)).not.toContain('**Children');
+    expect(lookup.structuredContent).toMatchObject({
+      found: [{ code: '861007', source: 'NDC', ...hierarchy }],
+    });
+    for (const result of [direct, lookup]) {
+      expect(allText(result)).toContain('**Parent:** (none — root)');
+      expect(allText(result)).toContain('**Children (0):**');
+      expect(allText(result)).toContain('Complete: no further children exist beyond those listed.');
+    }
+    expect(allText(lookup)).toContain('**Resolved via:** NDC');
+  });
+
   it.each([
     ['0002-0152-01', '2679323'],
     ['0002015201', '2679323'],
@@ -803,9 +823,7 @@ describe('release provenance and current-code status', () => {
 /**
  * ICD-10-CM, ICD-10-PCS, and HCPCS Level II carry a real billing signal, and the
  * RxNorm billability and short-description fixes (#37, #42) derive RxNorm's values
- * from the system rather than the stored row. These pins hold the three billing
- * systems byte-for-byte on both client surfaces, so a system-level derivation
- * that leaks past RxNorm fails here rather than shipping as a silent change.
+ * from the system rather than the stored row. These pins cover how the fields co-exist with the dates on both surfaces.
  */
 describe('billing-system output, pinned on both surfaces', () => {
   /** The rendered `format()` block — the first content block of a success. */
@@ -818,8 +836,15 @@ describe('billing-system output, pinned on both surfaces', () => {
     [
       'E11.9',
       undefined,
-      { system: 'ICD10CM', code: 'E11.9', status: 'valid_billable', billable: true, whyNot: null },
-      '## E11.9 — ICD-10-CM\n**Status:** ✅ Valid and billable\n**Billable:** Yes',
+      {
+        system: 'ICD10CM',
+        code: 'E11.9',
+        status: 'valid_billable',
+        billable: true,
+        whyNot: null,
+        lastValidDate: null,
+      },
+      '## E11.9 — ICD-10-CM\n**Status:** ✅ Valid and billable\n**Billable:** Yes\n**lastValidDate:** n/a',
     ],
     [
       'E11',
@@ -829,10 +854,11 @@ describe('billing-system output, pinned on both surfaces', () => {
         code: 'E11',
         status: 'valid_header',
         billable: false,
+        lastValidDate: null,
         whyNot:
           'Valid category/header, but not billable — submit a more specific child code instead.',
       },
-      '## E11 — ICD-10-CM\n**Status:** ⚠️ Valid category/header — not billable\n**Billable:** No\n\nValid category/header, but not billable — submit a more specific child code instead.',
+      '## E11 — ICD-10-CM\n**Status:** ⚠️ Valid category/header — not billable\n**Billable:** No\n**lastValidDate:** n/a\n\nValid category/header, but not billable — submit a more specific child code instead.',
     ],
     [
       'B00',
@@ -842,11 +868,12 @@ describe('billing-system output, pinned on both surfaces', () => {
         code: 'B00',
         status: 'valid_header',
         billable: false,
+        lastValidDate: null,
         whyNot:
           'Valid category/header, but not billable — submit a more specific child code instead.',
         alsoInSystems: ['ICD10CM'],
       },
-      '## B00 — ICD-10-PCS\n**Status:** ⚠️ Valid category/header — not billable\n**Billable:** No\n\nValid category/header, but not billable — submit a more specific child code instead.\n\n**Also in:** ICD10CM — the same code string is a different code there, with its own billability; re-call with that `system` to validate it.',
+      '## B00 — ICD-10-PCS\n**Status:** ⚠️ Valid category/header — not billable\n**Billable:** No\n**lastValidDate:** n/a\n\nValid category/header, but not billable — submit a more specific child code instead.\n\n**Also in:** ICD10CM — the same code string is a different code there, with its own billability; re-call with that `system` to validate it.',
     ],
     [
       'C5271',
@@ -856,19 +883,23 @@ describe('billing-system output, pinned on both surfaces', () => {
         code: 'C5271',
         status: 'terminated',
         billable: false,
+        lastValidDate: '2025-12-31',
         whyNot:
           'Code terminated — its last valid date was 2025-12-31; no longer valid for current claims.',
       },
-      '## C5271 — HCPCS Level II\n**Status:** ⛔ Terminated\n**Billable:** No\n\nCode terminated — its last valid date was 2025-12-31; no longer valid for current claims.',
+      '## C5271 — HCPCS Level II\n**Status:** ⛔ Terminated\n**Billable:** No\n**lastValidDate:** 2025-12-31\n\nCode terminated — its last valid date was 2025-12-31; no longer valid for current claims.',
     ],
-  ] as const)('check_code %s (system %s) is unchanged', async (code, system, structured, text) => {
-    const result = await runToolContract(checkCodeTool, { code, ...(system ? { system } : {}) });
-    expect(result.isError).toBeFalsy();
-    expect(result.structuredContent).toEqual(structured);
-    expect(formatText(result)).toBe(text);
-  });
+  ] as const)(
+    'check_code %s (system %s) renders its billing verdict and date',
+    async (code, system, structured, text) => {
+      const result = await runToolContract(checkCodeTool, { code, ...(system ? { system } : {}) });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toEqual(structured);
+      expect(formatText(result)).toBe(text);
+    },
+  );
 
-  it('get_code decodes one code per billing system unchanged', async () => {
+  it('get_code decodes one code per billing system with the recorded dates', async () => {
     const result = await runToolContract(getCodeTool, {
       codes: ['E11.9', '0DTJ4ZZ', 'E0110', 'C5271'],
     });
@@ -882,6 +913,8 @@ describe('billing-system output, pinned on both surfaces', () => {
           billable: true,
           header: false,
           chapter: 'E',
+          addedDate: null,
+          lastValidDate: null,
         },
         {
           system: 'ICD10PCS',
@@ -891,6 +924,8 @@ describe('billing-system output, pinned on both surfaces', () => {
           billable: true,
           header: false,
           chapter: '0',
+          addedDate: null,
+          lastValidDate: null,
         },
         {
           system: 'HCPCS',
@@ -901,6 +936,8 @@ describe('billing-system output, pinned on both surfaces', () => {
           billable: true,
           header: false,
           chapter: 'E',
+          addedDate: '1986-01-01',
+          lastValidDate: null,
         },
         {
           system: 'HCPCS',
@@ -911,6 +948,8 @@ describe('billing-system output, pinned on both surfaces', () => {
           billable: false,
           header: false,
           chapter: 'C',
+          addedDate: '2014-01-01',
+          lastValidDate: '2025-12-31',
         },
       ],
       notFound: [],
@@ -920,25 +959,29 @@ describe('billing-system output, pinned on both surfaces', () => {
         '## E11.9 — ICD-10-CM',
         '**billable: yes, header: no** · chapter E',
         'Type 2 diabetes mellitus without complications',
+        'addedDate: n/a, lastValidDate: n/a',
         '',
         '## 0DTJ4ZZ — ICD-10-PCS',
         '**billable: yes, header: no** · chapter 0',
         'Resection of Appendix, Percutaneous Endoscopic Approach',
+        'addedDate: n/a, lastValidDate: n/a',
         '',
         '## E0110 — HCPCS Level II',
         '**billable: yes, header: no** · chapter E',
         'Crutches, forearm, includes crutches of various materials, adjustable or fixed, pair, complete with tips and handgrips',
         '_Short:_ Crutch forearm pair',
+        'addedDate: 1986-01-01, lastValidDate: n/a',
         '',
         '## C5271 — HCPCS Level II',
         '**billable: no, header: no** · chapter C',
         'Application of low cost skin substitute graft to trunk, arms, legs, total wound surface area up to 100 sq cm; first 25 sq cm or less wound surface area',
         '_Short:_ Low cost skin substitute app',
+        'addedDate: 2014-01-01, lastValidDate: 2025-12-31',
       ].join('\n'),
     );
   });
 
-  it('search_codes and browse_hierarchy render ICD-10-CM rows unchanged', async () => {
+  it('search_codes adds null dates to ICD-10-CM while browse_hierarchy retains its shape', async () => {
     const search = await runToolContract(searchCodesTool, {
       query: 'type 2 diabetes mellitus without complications',
       system: 'ICD10CM',
@@ -953,6 +996,8 @@ describe('billing-system output, pinned on both surfaces', () => {
         billable: true,
         header: false,
         chapter: 'E',
+        addedDate: null,
+        lastValidDate: null,
       },
       {
         system: 'ICD10CM',
@@ -962,14 +1007,16 @@ describe('billing-system output, pinned on both surfaces', () => {
         billable: true,
         header: false,
         chapter: 'E',
+        addedDate: null,
+        lastValidDate: null,
       },
     ]);
     expect(formatText(search)).toBe(
       [
         '## 2 matching code(s)',
         '',
-        '- **E11.9** (ICD-10-CM; billable: yes, header: no · chapter E): Type 2 diabetes mellitus without complications',
-        '- **E11.A** (ICD-10-CM; billable: yes, header: no · chapter E): Type 2 diabetes mellitus without complications in remission',
+        '- **E11.9** (ICD-10-CM; billable: yes, header: no · chapter E · addedDate: n/a, lastValidDate: n/a): Type 2 diabetes mellitus without complications',
+        '- **E11.A** (ICD-10-CM; billable: yes, header: no · chapter E · addedDate: n/a, lastValidDate: n/a): Type 2 diabetes mellitus without complications in remission',
       ].join('\n'),
     );
 
@@ -1026,6 +1073,8 @@ const PROZAC_ROW = {
   billable: null,
   header: false,
   chapter: 'SBD',
+  addedDate: null,
+  lastValidDate: null,
 };
 
 // https://github.com/cyanheads/medical-codes-mcp-server/issues/37
@@ -1044,6 +1093,7 @@ describe('RxNorm concepts in the shipped corpus', () => {
       status: 'valid',
       billable: null,
       whyNot: null,
+      lastValidDate: null,
     });
     const text = allText(result);
     expect(text).toContain('**Billable:** n/a');
@@ -2097,141 +2147,193 @@ describe('ICD-10-PCS section values passed back as codes against the shipped cor
   });
 });
 
-// https://github.com/cyanheads/medical-codes-mcp-server/issues/68
-describe('get_code batch byte budget against the shipped index', () => {
-  const within = (page: GetCodePage) =>
-    page.contentBytes <= REPLY_BUDGET_BYTES && page.structuredBytes <= REPLY_BUDGET_BYTES;
+describe('decode batches and HCPCS dates', () => {
+  it('decodes 50 categories with hierarchy in a single response', async () => {
+    const codes = (
+      await bundledRows<{ code: string }>(
+        `SELECT code FROM codes WHERE system = 'ICD10CM' AND length(code) = 3
+       AND code BETWEEN 'A00' AND 'A58' ORDER BY code`,
+      )
+    ).map(({ code }) => code);
+    expect(codes).toHaveLength(50);
+    const reply = await getCodePage({ codes, system: 'ICD10CM', includeHierarchy: true });
+    expect(reply.found.map((entry) => entry.code)).toEqual(codes);
+    expect(reply.notFound).toEqual([]);
+    expect(reply.structured).not.toHaveProperty('deferred');
+    expect(reply.text).not.toContain('### Deferred');
+    expect(reply.text.match(/^## /gm)).toHaveLength(50);
+  });
 
+  it('relays dates on HCPCS hierarchy children without adding dates to browse or map', async () => {
+    const hierarchy = await getCodePage({ codes: ['J'], system: 'HCPCS', includeHierarchy: true });
+    expect(hierarchy.found).toMatchObject([
+      {
+        code: 'J',
+        parent: null,
+        addedDate: null,
+        lastValidDate: null,
+        children: expect.arrayContaining([
+          expect.objectContaining({ code: 'J0120', addedDate: '1986-01-01', lastValidDate: null }),
+        ]),
+      },
+    ]);
+    expect(hierarchy.text).toMatch(/J0120.*addedDate: 1986-01-01.*lastValidDate: n\/a/);
+    const child = await getCodePage({ codes: ['J0120'], system: 'HCPCS', includeHierarchy: true });
+    expect(child.found).toMatchObject([{ code: 'J0120', parent: 'J', children: [] }]);
+
+    const browse = await runToolContract(browseHierarchyTool, { system: 'HCPCS', node: 'J' });
+    const map = await runToolContract(mapCodesTool, {
+      system: 'HCPCS',
+      from: 'J',
+      direction: 'children',
+    });
+    for (const response of [browse, map]) {
+      expect(response.isError).toBeFalsy();
+      expect(JSON.stringify(response.structuredContent)).not.toMatch(/addedDate|lastValidDate/);
+      expect(allText(response)).not.toMatch(/addedDate|lastValidDate/);
+    }
+  });
+
+  it('relays CMS added and last-valid dates through get, search, and check', async () => {
+    const get = await getCodePage({ codes: ['Q5131', 'G0556', 'G47.33'] });
+    expect(get.found).toMatchObject([
+      { code: 'Q5131', addedDate: '2023-07-01', lastValidDate: '2024-12-31' },
+      { code: 'G0556', addedDate: '2025-01-01', lastValidDate: null },
+      { code: 'G47.33', addedDate: null, lastValidDate: null },
+    ]);
+    expect(get.text).toContain('2023-07-01');
+    expect(get.text).toContain('2024-12-31');
+
+    const search = await runToolContract(searchCodesTool, {
+      query: 'biosimilar',
+      system: 'HCPCS',
+      limit: 50,
+    });
+    expect(search.isError).toBeFalsy();
+    expect(searchCodesTool.output.parse(search.structuredContent).codes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'Q5131',
+          addedDate: '2023-07-01',
+          lastValidDate: '2024-12-31',
+        }),
+      ]),
+    );
+    expect(search.content).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ text: expect.stringMatching(/Q5131.*2023-07-01.*2024-12-31/) }),
+      ]),
+    );
+
+    const check = await runToolContract(checkCodeTool, { code: 'Q5131' });
+    expect(check.structuredContent).toMatchObject({
+      status: 'terminated',
+      billable: false,
+      lastValidDate: '2024-12-31',
+      whyNot:
+        'Code terminated — its last valid date was 2024-12-31; no longer valid for current claims.',
+    });
+    expect(check.content).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ text: expect.stringContaining('**lastValidDate:** 2024-12-31') }),
+      ]),
+    );
+  });
+});
+
+describe('get_code heavy batches against the shipped index', () => {
   /** The codes a query selects, one per row, in the order it returns them. */
   async function select(sql: string): Promise<string[]> {
     return (await bundledRows<{ code: string }>(sql)).map((row) => row.code);
   }
 
-  /**
-   * Walk a heavy batch to its end and hold it to the unbudgeted reply: every page
-   * within the budget on both surfaces, the budget binding at least once, and the
-   * pages' found and notFound together equal to one unbudgeted pass, in order.
-   */
-  async function expectWalkMatches(args: GetCodeArgs, anchor: string): Promise<void> {
-    const walk = await walkGetCode(args);
-    expect(walk.pages.length).toBeGreaterThan(1);
-    for (const page of walk.pages) expect(within(page)).toBe(true);
-    const reference = await unbudgetedGetCode(args, anchor);
-    expect(walk.found).toEqual(reference.found);
-    expect(walk.notFound).toEqual(reference.notFound);
+  async function expectBatchMatches(args: GetCodeArgs, anchor: string): Promise<void> {
+    const batch = await getCodePage(args);
+    const reference = await getCodeIndividually(args, anchor);
+    expect(batch.found).toEqual(reference.found);
+    expect(batch.notFound).toEqual(reference.notFound);
+    expect(batch.text.match(/^## /gm)).toHaveLength(reference.found.length);
   }
 
-  it('walks the 50 ICD-10-CM codes with the most children, with their hierarchy', async () => {
+  it('decodes the 50 ICD-10-CM codes with the most children, with their hierarchy', async () => {
     const codes = await select(
       `SELECT p.code AS code FROM codes p JOIN codes c ON c.system = p.system AND c.parent = p.code
        WHERE p.system = 'ICD10CM' GROUP BY p.code ORDER BY COUNT(*) DESC, p.code LIMIT 50`,
     );
     expect(codes).toHaveLength(50);
-    await expectWalkMatches(
+    await expectBatchMatches(
       { codes: codes.map((code) => displayCode('ICD10CM', code)), includeHierarchy: true },
       'E11.9',
     );
   });
 
-  it('walks all 17 HCPCS range buckets, with their hierarchy', async () => {
+  it('decodes all 17 HCPCS range buckets, with their hierarchy', async () => {
     const codes = await select(
       `SELECT code FROM codes WHERE system = 'HCPCS' AND header = 1 ORDER BY code`,
     );
     expect(codes).toHaveLength(17);
-    await expectWalkMatches({ codes, system: 'HCPCS', includeHierarchy: true }, 'J0120');
+    await expectBatchMatches({ codes, system: 'HCPCS', includeHierarchy: true }, 'J0120');
   });
 
-  it('walks the 50 heaviest ICD-10-PCS table rows, with the complete codes under each', async () => {
+  it('decodes the 50 heaviest ICD-10-PCS table rows, with the complete codes under each', async () => {
     const codes = await select(
       `SELECT substr(code, 1, 3) AS code FROM codes WHERE system = 'ICD10PCS' AND length(code) = 7
        GROUP BY substr(code, 1, 3) ORDER BY SUM(length(long_desc)) DESC, code LIMIT 50`,
     );
     expect(codes).toHaveLength(50);
-    await expectWalkMatches({ codes, system: 'ICD10PCS', includeHierarchy: true }, '0DTJ4ZZ');
+    await expectBatchMatches({ codes, system: 'ICD10PCS', includeHierarchy: true }, '0DTJ4ZZ');
   });
 
-  it('walks the 50 longest HCPCS descriptors without hierarchy', async () => {
+  it('decodes the 50 longest HCPCS descriptors without hierarchy', async () => {
     const codes = await select(
       `SELECT code FROM codes WHERE system = 'HCPCS' ORDER BY length(long_desc) DESC, code LIMIT 50`,
     );
-    await expectWalkMatches({ codes, system: 'HCPCS' }, 'J0120');
+    await expectBatchMatches({ codes, system: 'HCPCS' }, 'J0120');
   });
 
-  it('walks a mixed auto-detected batch of buckets, misses, NDCs, and duplicates', async () => {
+  it('decodes a mixed auto-detected batch of buckets, misses, NDCs, and duplicates', async () => {
     const codes = Array.from(
       { length: 50 },
       (_, i) => ['G', 'J', 'A0100', 'S72.456', '0SG', '99999-8888-77', 'G0556', 'E11'][i % 8]!,
     );
-    await expectWalkMatches({ codes, includeHierarchy: true }, 'E11.9');
+    await expectBatchMatches({ codes, includeHierarchy: true }, 'E11.9');
   });
 
-  it('answers single G whole at the default cap, and defers J behind it', async () => {
-    const alone = await getCodePage({ codes: ['G'], system: 'HCPCS', includeHierarchy: true });
-    expect(within(alone)).toBe(true);
-    expect('deferred' in alone.structured).toBe(false);
+  it.each(['ICD10CM', 'ICD10PCS'] as const)(
+    'returns 50 plain %s code rows in one call',
+    async (system) => {
+      const codes = (
+        await select(`SELECT code FROM codes WHERE system = '${system}' ORDER BY code LIMIT 50`)
+      ).map((code) => displayCode(system, code));
+      expect(codes).toHaveLength(50);
+      const batch = await getCodePage({ codes, system });
+      expect(batch.found.map(({ code }) => code)).toEqual(codes);
+      expect(batch.found.every(({ children }) => children === undefined)).toBe(true);
+      expect(batch.text.match(/^## /gm)).toHaveLength(50);
+    },
+  );
 
-    const pair = await getCodePage({ codes: ['G', 'J'], system: 'HCPCS', includeHierarchy: true });
-    expect(pair.found).toEqual(alone.found);
-    expect(pair.deferred).toEqual(['J']);
-    expect(within(pair)).toBe(true);
-  });
-
-  it('answers a plain decode of 50 ICD-10-PCS table rows or ICD-10-CM codes in one reply', async () => {
-    for (const args of [
-      {
-        codes: await select(
-          `SELECT DISTINCT substr(code, 1, 3) AS code FROM codes WHERE system = 'ICD10PCS' AND length(code) = 7 ORDER BY code LIMIT 50`,
-        ),
-        system: 'ICD10PCS',
-      },
-      {
-        codes: (
-          await select(`SELECT code FROM codes WHERE system = 'ICD10CM' ORDER BY code LIMIT 50`)
-        ).map((code) => displayCode('ICD10CM', code)),
-      },
-    ]) {
-      const page = await getCodePage(args);
-      expect(page.found).toHaveLength(50);
-      expect('deferred' in page.structured).toBe(false);
-      expect(within(page)).toBe(true);
-    }
-  });
-
-  it('returns a lone code over the budget whole under MEDCODE_MAX_RESULTS=200', async () => {
+  it('keeps a 200-child cap independently for each root', async () => {
     const config = getServerConfig();
     const cap = config.maxResults;
     config.maxResults = 200;
     try {
-      const alone = await getCodePage({ codes: ['G'], system: 'HCPCS', includeHierarchy: true });
-      expect(alone.found[0]?.children).toHaveLength(200);
-      expect(alone.contentBytes).toBeGreaterThan(REPLY_BUDGET_BYTES);
-      expect(alone.structuredBytes).toBeGreaterThan(REPLY_BUDGET_BYTES);
-      expect('deferred' in alone.structured).toBe(false);
-
-      // The first code that resolves comes back whole; the next one is deferred.
-      const pair = await getCodePage({
+      const batch = await getCodePage({
         codes: ['G', 'J'],
         system: 'HCPCS',
         includeHierarchy: true,
       });
-      expect(pair.found).toEqual(alone.found);
-      expect(pair.deferred).toEqual(['J']);
-      // Re-called alone, J comes back whole too, over the budget by itself.
-      const next = await getCodePage({
-        codes: pair.deferred!,
-        system: 'HCPCS',
-        includeHierarchy: true,
-      });
-      expect(next.found.map((f) => f.code)).toEqual(['J']);
-      expect(next.structuredBytes).toBeGreaterThan(REPLY_BUDGET_BYTES);
-      expect(next.deferred).toBeUndefined();
+      expect(batch.found.map(({ code, children }) => [code, children?.length])).toEqual([
+        ['G', 200],
+        ['J', 200],
+      ]);
+      expect(batch.found).toMatchObject([{ childrenTruncated: true }, { childrenTruncated: true }]);
+      expect(batch.text.match(/More children exist beyond those shown/g)).toHaveLength(2);
     } finally {
       config.maxResults = cap;
     }
   });
 });
-
-// https://github.com/cyanheads/medical-codes-mcp-server/issues/75
 describe('the caller-value echo bound against the shipped index', () => {
   const q = (count: number) => 'q'.repeat(count);
   const spaces = (count: number) => ' '.repeat(count);
@@ -2278,70 +2380,30 @@ describe('the caller-value echo bound against the shipped index', () => {
     expect(carriesPast64(json, value), 'structuredContent').toBe(false);
   }
 
-  const within = (page: GetCodePage) =>
-    page.contentBytes <= REPLY_BUDGET_BYTES && page.structuredBytes <= REPLY_BUDGET_BYTES;
-
-  /** Every page of a get_code batch, re-called with `codes: deferred` until none comes back. */
-  async function walk(args: GetCodeArgs): Promise<GetCodePage[]> {
-    const pages: GetCodePage[] = [];
-    for (let codes = args.codes; ; ) {
-      const page = await getCodePage({ ...args, codes });
-      pages.push(page);
-      if (page.deferred === undefined) return pages;
-      expect(page.deferred.length).toBeLessThan(codes.length);
-      codes = page.deferred;
-    }
-  }
-
-  it('answers E11.9 beside 49 values of 10,000 characters within the reply budget, in either order', async () => {
+  it('answers a full batch with bounded echoes in either request order', async () => {
     const many = Array.from({ length: 49 }, () => Q);
     for (const codes of [
       ['E11.9', ...many],
       [...many, 'E11.9'],
     ]) {
-      const pages = await walk({ codes });
-      for (const page of pages) {
-        expect(within(page)).toBe(true);
-        expectBounded(page, Q);
-      }
-      expect(pages.flatMap((page) => page.found).map((f) => f.code)).toEqual(['E11.9']);
-      expect(pages.flatMap((page) => page.notFound).map((n) => n.code)).toEqual(
-        many.map(() => CUT),
-      );
+      const batch = await getCodePage({ codes });
+      expectBounded(batch, Q);
+      expect(batch.found.map((found) => found.code)).toEqual(['E11.9']);
+      expect(batch.notFound.map((miss) => miss.code)).toEqual(many.map(() => CUT));
     }
   });
 
-  it('answers E11.9 beside one overlong value, and three beside one of 30,000 characters, within the budget', async () => {
-    for (const [codes, hits] of [
-      [['E11.9', Q], 1],
-      [['E11.9', 'E11.9', q(30_000), 'E11.9'], 3],
-    ] as const) {
-      const pages = await walk({ codes: [...codes] });
-      for (const page of pages) {
-        expect(within(page)).toBe(true);
-        expectBounded(page, q(30_000));
-      }
-      expect(pages.flatMap((page) => page.found).map((f) => f.code)).toEqual(
-        Array.from({ length: hits }, () => 'E11.9'),
-      );
-      expect(pages.flatMap((page) => page.notFound).map((n) => n.code)).toEqual([CUT]);
-    }
-  });
-
-  it('hands deferred values back cut or trimmed, and the pages add up to the single answers', async () => {
+  it('resolves a padded HCPCS code in the same batch as bulky hierarchy and a bounded miss', async () => {
     const padded = `${spaces(100)}J0120${spaces(100)}`;
-    const args = { codes: ['G', 'J', Q, padded], system: 'HCPCS', includeHierarchy: true };
-    const pages = await walk(args);
-    expect(pages.length).toBeGreaterThan(1);
-    for (const page of pages) {
-      expectBounded(page, Q);
-      expectBounded(page, padded);
-      for (const value of page.deferred ?? []) expect([...value].length).toBeLessThanOrEqual(65);
-    }
-    expect(pages[0]?.deferred?.filter((value) => value.trim() === 'J0120')).toEqual(['J0120']);
-    const reference = await unbudgetedGetCode(args, 'J0120');
-    expect(pages.flatMap((page) => page.found)).toEqual(reference.found);
-    expect(pages.flatMap((page) => page.notFound)).toEqual(reference.notFound);
+    const batch = await getCodePage({
+      codes: ['G', 'J', Q, padded],
+      system: 'HCPCS',
+      includeHierarchy: true,
+    });
+    expect(batch.found.map(({ code }) => code)).toEqual(['G', 'J', 'J0120']);
+    expect(batch.notFound.map(({ code }) => code)).toEqual([CUT]);
+    expectBounded(batch, Q);
+    expectBounded(batch, padded);
   });
 
   const OVERLONG_CALLS: [string, unknown, Record<string, unknown>][] = [

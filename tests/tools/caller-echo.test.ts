@@ -1,8 +1,8 @@
 /**
  * @fileoverview The caller-value echo bound (#75) as each tool wires it, against the
  * fixture DB: a code input longer than 64 characters once trimmed is not looked up
- * and misses with its tool's usual reason, every miss, notice, notFound or deferred
- * row, and log field carries at most the value's first 64 trimmed characters and
+ * and misses with its tool's usual reason, every miss, notice, notFound row,
+ * and log field carries at most the value's first 64 trimmed characters and
  * `…`, and a value of 64 characters or fewer echoes as it always has. The echo
  * helper's own branches are tabled once, in tests/services/echo.test.ts; these
  * tests take one case per side of each branch a tool adds.
@@ -24,14 +24,7 @@ import { mapCodesTool } from '@/mcp-server/tools/definitions/map-codes.tool.js';
 import { searchCodesTool } from '@/mcp-server/tools/definitions/search-codes.tool.js';
 import type { CodeIndexService } from '@/services/code-index/code-index-service.js';
 import { readCommonMark } from '../helpers/commonmark.ts';
-import {
-  type GetCodeArgs,
-  type GetCodePage,
-  getCodePage,
-  REPLY_BUDGET_BYTES,
-  unbudgetedGetCode,
-  walkGetCode,
-} from '../helpers/get-code-pages.ts';
+import { type GetCodeArgs, getCodePage } from '../helpers/get-code-pages.ts';
 import { ensureIndex } from '../helpers/index-fixture.ts';
 
 /** A value no code could be: 10,000 characters of one letter. */
@@ -40,8 +33,7 @@ const Q = 'q'.repeat(10_000);
 const CUT = `${'q'.repeat(64)}…`;
 /**
  * medcode_get_code's reason for a value it did not look up. It names neither the
- * value nor its length, so the cut value a `deferred` row hands back, re-sent,
- * misses with this same entry.
+ * value nor its length. The abbreviated value, when re-sent, yields the same miss.
  */
 const NOT_LOOKED_UP =
   'Not looked up: longer than 64 characters once trimmed, and no bundled code, RXCUI, NDC, or class ID is that long.';
@@ -261,21 +253,35 @@ describe('medcode_get_code', () => {
     expect(page.notFound).toEqual([{ code: `E${'.'.repeat(60)}11.…`, reason: NOT_LOOKED_UP }]);
   });
 
-  it('holds 49 values of 10,000 characters and a code that resolves under the budget', async () => {
-    const page = await getCodePage({ codes: [...Array.from({ length: 49 }, () => Q), 'E11.9'] });
-    expect(page.found.map((f) => f.code)).toEqual(['E11.9']);
-    expect(page.notFound.map((n) => n.code)).toEqual(Array.from({ length: 49 }, () => CUT));
-    expect(page.contentBytes).toBeLessThanOrEqual(REPLY_BUDGET_BYTES);
-    expect(page.structuredBytes).toBeLessThanOrEqual(REPLY_BUDGET_BYTES);
+  it('bounds every caller echo in a full 50-code batch', async () => {
+    const batch = await reply(getCodeTool, {
+      codes: [...Array.from({ length: 49 }, () => Q), 'E11.9'],
+    });
+    expect(batch.error).toBeUndefined();
+    expect(batch.structured.found).toMatchObject([{ code: 'E11.9' }]);
+    expect(batch.structured.notFound).toEqual(
+      Array.from({ length: 49 }, () => ({ code: CUT, reason: NOT_LOOKED_UP })),
+    );
+    for (const surface of [readCommonMark(batch.text), batch.json]) {
+      expect(longestRun(surface, 'q')).toBe(64);
+      expect(surface.split(CUT)).toHaveLength(50);
+    }
   });
 
-  it('answers a 30,000-character value among codes that resolve in one reply, its echo sized cut', async () => {
-    const page = await getCodePage({ codes: ['E11.9', 'E11.9', 'q'.repeat(30_000), 'E11.9'] });
-    expect(page.deferred).toBeUndefined();
-    expect(page.found.map((f) => f.code)).toEqual(['E11.9', 'E11.9', 'E11.9']);
-    expect(page.notFound).toEqual([{ code: CUT, reason: NOT_LOOKED_UP }]);
-    expect(page.contentBytes).toBeLessThanOrEqual(REPLY_BUDGET_BYTES);
-    expect(page.structuredBytes).toBeLessThanOrEqual(REPLY_BUDGET_BYTES);
+  it('bounds echoes of long and padded values among heavy hierarchy results', async () => {
+    const batch = await getCodePage({
+      codes: [...Array.from({ length: 46 }, () => 'S8266'), Q, padded('S8266'), ' ZZZ8 ', 'S8266'],
+      includeHierarchy: true,
+    });
+    expect(batch.found).toHaveLength(48);
+    expect(batch.notFound).toMatchObject([
+      { code: CUT, reason: NOT_LOOKED_UP },
+      { code: ' ZZZ8 ' },
+    ]);
+    for (const surface of [readCommonMark(batch.text), JSON.stringify(batch.structured)]) {
+      expect(longestRun(surface, 'q')).toBe(64);
+      expect(longestRun(surface, ' ')).toBeLessThan(64);
+    }
   });
 
   it('names a long value cut, with its length, in no_codes_found', async () => {
@@ -283,84 +289,6 @@ describe('medcode_get_code', () => {
     expect(r.error?.data?.reason).toBe('no_codes_found');
     expect(r.error?.message).toContain(`"${CUT}" (10,000 characters)`);
     expectBounded(r, 1_000);
-  });
-
-  // The heaviest fixture decode under includeHierarchy, ~0.8 KB on each surface.
-  const HEAVY = 'S8266';
-  const heavies = (count: number) => Array.from({ length: count }, () => HEAVY);
-  const withinBudget = (page: GetCodePage) => {
-    expect(page.contentBytes).toBeLessThanOrEqual(REPLY_BUDGET_BYTES);
-    expect(page.structuredBytes).toBeLessThanOrEqual(REPLY_BUDGET_BYTES);
-  };
-
-  it('defers past the cut a long value cut, a padded one trimmed, and a short one as sent, on both surfaces', async () => {
-    const sent = [...heavies(30), Q, padded(HEAVY), ' ZZZ8 ', HEAVY];
-    const page = await getCodePage({ codes: sent, includeHierarchy: true });
-    withinBudget(page);
-    // The cut falls among the heavy codes, and every input from it on comes back unprocessed.
-    const deferred = page.deferred ?? [];
-    expect(deferred.length).toBeGreaterThan(4);
-    expect(page.found).toHaveLength(sent.length - deferred.length);
-    expect(page.notFound).toEqual([]);
-    expect(deferred).toEqual([...heavies(deferred.length - 4), CUT, HEAVY, ' ZZZ8 ', HEAVY]);
-    const listed = readCommonMark(page.text.slice(page.text.indexOf('### Deferred')))
-      .split('\n')
-      .filter((line) => line.startsWith('⟨strong⟩'));
-    expect(listed.slice(-4, -2)).toEqual([`⟨strong⟩${CUT}⟨/strong⟩`, `⟨strong⟩${HEAVY}⟨/strong⟩`]);
-    // content[] writes a code's edge spaces as character references, so it is read back.
-    for (const surface of [readCommonMark(page.text), JSON.stringify(page.structured)]) {
-      expect(longestRun(surface, 'q')).toBe(64);
-      expect(longestRun(surface, ' ')).toBeLessThan(64);
-    }
-  });
-
-  it('pages long and padded values before, between, and after the codes that resolve to the single call, byte for byte', async () => {
-    const args = {
-      codes: [
-        // Before the first code that resolves: never deferred.
-        Q,
-        padded('ZZZ1'),
-        ...heavies(18),
-        // Between codes that resolve, ahead of the cut.
-        Q,
-        padded(HEAVY),
-        padded('ZZZ2'),
-        ' ZZZ3 ',
-        ...heavies(18),
-        // Between codes that resolve, past the cut: deferred, and re-sent as echoed.
-        Q,
-        padded(HEAVY),
-        padded('ZZZ4'),
-        HEAVY,
-        // After the last code that resolves: deferred with it, answered on the last page.
-        Q,
-        padded('ZZZ5'),
-      ],
-      includeHierarchy: true,
-    };
-    const walk = await walkGetCode(args);
-    expect(walk.pages.length).toBeGreaterThan(1);
-    for (const page of walk.pages) withinBudget(page);
-    // Later pages were sent the long value cut and the padded ones trimmed.
-    const resent = walk.pages.slice(1).flatMap((page) => page.sent);
-    expect(resent.filter((code) => code === CUT)).toHaveLength(2);
-    expect(resent).toEqual(expect.arrayContaining(['ZZZ4', 'ZZZ5']));
-    expect(resent.filter((code) => [...code].length > 65)).toEqual([]);
-
-    const reference = await unbudgetedGetCode(args, 'E11.9');
-    expect(JSON.stringify(walk.found)).toBe(JSON.stringify(reference.found));
-    expect(JSON.stringify(walk.notFound)).toBe(JSON.stringify(reference.notFound));
-    expect(walk.notFound.map((n) => n.code)).toEqual([
-      CUT,
-      'ZZZ1',
-      CUT,
-      'ZZZ2',
-      ' ZZZ3 ',
-      CUT,
-      'ZZZ4',
-      CUT,
-      'ZZZ5',
-    ]);
   });
 });
 
@@ -447,7 +375,7 @@ describe('medcode_map_codes', () => {
         undefined,
       );
       expect(r.error?.data?.reason).toBe('no_mapping');
-      const message = `No bundled code matches "${CUT}" (10,000 characters).`;
+      const message = `No bundled RxNorm drug name matches "${CUT}" (10,000 characters).`;
       expect(r.error?.message).toBe(message);
       expect(readCommonMark(r.text)).toContain(message);
       expectBounded(r, 1_000);

@@ -151,6 +151,8 @@ describe('content[] reads back what structuredContent carries', () => {
     const out = getCodeTool.output.parse({
       found: [
         {
+          addedDate: null,
+          lastValidDate: null,
           system: 'ICD10CM',
           code: hazard('code'),
           description: hazard('description', '#'),
@@ -161,6 +163,8 @@ describe('content[] reads back what structuredContent carries', () => {
           parent: hazard('parent'),
           children: [
             {
+              addedDate: null,
+              lastValidDate: null,
               system: 'ICD10CM',
               code: hazard('child-code'),
               description: hazard('child-description'),
@@ -213,6 +217,8 @@ describe('content[] reads back what structuredContent carries', () => {
     const out = searchCodesTool.output.parse({
       codes: [
         {
+          addedDate: null,
+          lastValidDate: null,
           system: 'HCPCS',
           code: hazard('code'),
           description: hazard('description'),
@@ -252,6 +258,7 @@ describe('content[] reads back what structuredContent carries', () => {
       code: hazard('code'),
       status: 'terminated',
       billable: false,
+      lastValidDate: '2024-12-31',
       whyNot: hazard('why-not', '#'),
     });
     expectReadsBack(textOf(checkCodeTool.format!(out)), [out.code, out.whyNot]);
@@ -458,6 +465,8 @@ describe('medcode_get_code format', () => {
     const out = getCodeTool.output.parse({
       found: [
         {
+          addedDate: null,
+          lastValidDate: null,
           system: 'ICD10CM',
           code: 'A00',
           description: 'Cholera',
@@ -468,6 +477,8 @@ describe('medcode_get_code format', () => {
           parent: null,
           children: [
             {
+              addedDate: null,
+              lastValidDate: null,
               system: 'ICD10CM',
               code: 'A00.0',
               description: null,
@@ -501,6 +512,8 @@ describe('medcode_get_code format', () => {
     const out = getCodeTool.output.parse({
       found: [
         {
+          addedDate: null,
+          lastValidDate: null,
           system: 'ICD10PCS',
           code: 'B00',
           description: 'Imaging, Central Nervous System, Plain Radiography',
@@ -511,6 +524,8 @@ describe('medcode_get_code format', () => {
           parent: null,
           children: [
             {
+              addedDate: null,
+              lastValidDate: null,
               system: 'ICD10PCS',
               code: 'B00B0ZZ',
               description: 'Plain Radiography of Spinal Cord using High Osmolar Contrast',
@@ -539,6 +554,8 @@ describe('medcode_get_code format', () => {
     const out = getCodeTool.output.parse({
       found: [
         {
+          addedDate: null,
+          lastValidDate: null,
           system: 'RXNORM',
           code: '161',
           description: null,
@@ -560,9 +577,7 @@ describe('medcode_get_code format', () => {
     expect(text).not.toContain('null');
   });
 
-  // A batch under the byte budget (#68) answers byte for byte as it always has:
-  // blocks a blank line apart, the Not found section last, and no deferred field.
-  it('composes an under-budget batch exactly, on both surfaces', async () => {
+  it('composes a mixed batch exactly, on both surfaces', async () => {
     const result = await runToolContract(getCodeTool, {
       codes: ['J0120', '11111-2222-33', 'A0100', 'ZZZ9'],
       includeHierarchy: true,
@@ -573,6 +588,7 @@ describe('medcode_get_code format', () => {
         '**billable: yes, header: no** · chapter J',
         'Injection, tetracycline, up to 250 mg',
         '_Short:_ Tetracycline injection',
+        'addedDate: n/a, lastValidDate: n/a',
         '**Parent:** J',
         '**Children (0):**',
         '_Complete: no further children exist beyond those listed._',
@@ -580,7 +596,11 @@ describe('medcode_get_code format', () => {
         '## 198440 — RxNorm',
         '**billable: n/a, header: no** · chapter SCD',
         'Acetaminophen 500 MG Oral Tablet',
+        'addedDate: n/a, lastValidDate: n/a',
         '**Resolved via:** NDC',
+        '**Parent:** (none — root)',
+        '**Children (0):**',
+        '_Complete: no further children exist beyond those listed._',
         '',
         '### Not found (2)',
         '- **A0100**: "A0100" matches multiple systems — re-call with an explicit system to disambiguate. [ICD10CM, HCPCS]',
@@ -588,37 +608,8 @@ describe('medcode_get_code format', () => {
       ].join('\n'),
     );
     expect(JSON.stringify(result.structuredContent)).toBe(
-      '{"found":[{"system":"HCPCS","code":"J0120","description":"Injection, tetracycline, up to 250 mg","shortDescription":"Tetracycline injection","billable":true,"header":false,"chapter":"J","parent":"J","children":[],"childrenTruncated":false},{"system":"RXNORM","code":"198440","description":"Acetaminophen 500 MG Oral Tablet","shortDescription":null,"billable":null,"header":false,"chapter":"SCD","source":"NDC"}],"notFound":[{"code":"A0100","reason":"\\"A0100\\" matches multiple systems — re-call with an explicit system to disambiguate.","candidateSystems":["ICD10CM","HCPCS"]},{"code":"ZZZ9","reason":"\\"ZZZ9\\" is not present in any bundled code system, and matches no bundled code shape."}]}',
+      '{"found":[{"addedDate":null,"lastValidDate":null,"system":"HCPCS","code":"J0120","description":"Injection, tetracycline, up to 250 mg","shortDescription":"Tetracycline injection","billable":true,"header":false,"chapter":"J","parent":"J","children":[],"childrenTruncated":false},{"addedDate":null,"lastValidDate":null,"system":"RXNORM","code":"198440","description":"Acetaminophen 500 MG Oral Tablet","shortDescription":null,"billable":null,"header":false,"chapter":"SCD","parent":null,"children":[],"childrenTruncated":false,"source":"NDC"}],"notFound":[{"code":"A0100","reason":"\\"A0100\\" matches multiple systems — re-call with an explicit system to disambiguate.","candidateSystems":["ICD10CM","HCPCS"]},{"code":"ZZZ9","reason":"\\"ZZZ9\\" is not present in any bundled code system, and matches no bundled code shape."}]}',
     );
-  });
-
-  // https://github.com/cyanheads/medical-codes-mcp-server/issues/68
-  it('renders deferred codes as written, last, with the re-call instruction', () => {
-    const out = getCodeTool.output.parse({
-      found: [
-        {
-          system: 'HCPCS',
-          code: 'G',
-          description: 'Procedures/professional services (temporary)',
-          shortDescription: null,
-          billable: false,
-          header: true,
-          chapter: 'G',
-        },
-      ],
-      notFound: [{ code: 'ZZZ9', reason: 'absent' }],
-      deferred: ['J', hazard('deferred'), hazard('deferred-hash', '#')],
-    }) as { deferred?: string[] };
-    // The field survives output parsing, so structuredContent carries it.
-    expect(out.deferred).toEqual(['J', hazard('deferred'), hazard('deferred-hash', '#')]);
-    const text = textOf(getCodeTool.format!(out as never));
-    expect(text.indexOf('### Deferred (3)')).toBeGreaterThan(text.indexOf('### Not found (1)'));
-    const section = text.slice(text.indexOf('### Deferred (3)'));
-    expect(section).toContain(
-      'Re-call medcode_get_code with these as `codes` and the same `system` and `includeHierarchy`',
-    );
-    expect(section).toContain('24,000-byte');
-    expectReadsBack(section, out.deferred ?? []);
   });
 });
 
@@ -681,7 +672,7 @@ describe('medcode_check_code format', () => {
     const text = textOf(checkCodeTool.format!(out));
     expect(text).toContain('**Billable:** Yes');
     expect(text).toContain('Valid and billable');
-    expect(text.trimEnd().endsWith('**Billable:** Yes')).toBe(true);
+    expect(text.trimEnd().endsWith('**lastValidDate:** n/a')).toBe(true);
   });
 });
 

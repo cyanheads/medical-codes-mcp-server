@@ -4,7 +4,7 @@ description: Judgment for the medcode_* tools (ICD-10-CM, ICD-10-PCS, HCPCS Leve
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
@@ -14,10 +14,10 @@ Offline and keyless. Each system carries exactly one release: the current ICD-10
 Not here, so say so instead of searching for a stand-in:
 
 - **CPT / HCPCS Level I** (five-digit numeric codes such as 99213). A `medcode_get_code` or `medcode_check_code` miss names them out of scope; a search simply finds nothing. Never offer a HCPCS Level II or ICD-10-PCS code as "the CPT equivalent".
-- **SNOMED CT, LOINC, ICD-9-CM, ICD-11, the WHO ICD-10 base, MS-DRG, and ATC drug classes.** A value in ICD-9-CM form is ICD-9-CM, never an RXCUI or a code in a bundled system: a dotted all-digit value such as `250.00`, `724.2`, or `00.1`, or an external cause such as `E880.9`. Every tool misses it, with or without `system`, and says ICD-9-CM is not bundled.
+- **SNOMED CT, LOINC, ICD-9-CM, ICD-11, the WHO ICD-10 base, MS-DRG, and ATC drug classes.** A dotted all-digit value such as `250.00`, `724.2`, or `00.1`, or an external-cause code such as `E880.9`, has ICD-9-CM form. Both `medcode_get_code` and `medcode_check_code` identify these forms as outside the bundle, including with an explicit `system`. Description search and drug-name mapping read their inputs as text.
 - **ICD-9-CM V codes.** A `V` code such as `V01.0` is not recognized as ICD-9-CM: `medcode_get_code` decodes it as the ICD-10-CM code its characters spell (`V01.0`, "Pedestrian injured in collision with pedal cycle in nontraffic accident"), and `V20.20` as HCPCS `V2020`. Never report a `V`-code answer as the meaning of an ICD-9-CM code.
 - **Prior releases and successor links.** No tool maps an old code to its replacement, a diagnosis to a procedure or HCPCS code, or an NDC to a HCPCS drug code.
-- **Coding rules and payment.** Records carry descriptions, billability, and hierarchy only. They carry no Excludes1/Excludes2 or code-first notes, no sequencing rules, no coverage policy (NCD/LCD), and no pricing.
+- **Coding rules and payment.** They carry no Excludes1/Excludes2 or code-first notes, no sequencing rules, no coverage policy (NCD/LCD), and no pricing.
 - **Drug labels and safety data.** Take the NDC or drug name to the openfda server.
 
 ## Identifiers
@@ -56,7 +56,7 @@ Not here, so say so instead of searching for a stand-in:
 
 ### Validating claim codes
 
-1. Decode the batch with `medcode_get_code`. Pass `system` when every code comes from one field. A reply carrying `deferred` stopped at its byte budget: re-call with those codes and the same `system` and `includeHierarchy` until none come back deferred, and only then treat the batch as decoded.
+1. Decode up to 50 codes per `medcode_get_code` call. Pass `system` when every code comes from one field. A mixed batch can return both `found` and `notFound`, so check both before treating the batch as decoded.
 2. Check each code with `medcode_check_code` against Gates 2–4.
 3. For a header, walk `medcode_map_codes` children to the billable leaves. A billable-only search on the header's title words also lists candidates, but the matches are not confined to that subtree: "type 2 diabetes mellitus" pulls in the `O24.1-` pregnancy codes. Filter the results by code prefix yourself.
 
@@ -64,12 +64,13 @@ Not here, so say so instead of searching for a stand-in:
 
 - **ICD-10-CM expanded at a fiscal-year update:** the old code stays as a non-billable header, and its children are the replacements. `M51.36` checks as `valid_header`, with children `M51.360`, `M51.361`, `M51.362`, and `M51.369`.
 - **ICD-10-CM no longer in the release:** the code answers `unknown_code`, and nothing names its successor. Search the key words of its old title.
-- **HCPCS terminated:** the result is `terminated` with the last valid date. Search the descriptor's drug or service name for a current code. `C9027` and `J9271` are both "Injection, pembrolizumab, 1 mg"; `C9027` is terminated and `J9271` is billable.
+- **HCPCS terminated:** read `lastValidDate` for the last day CMS allows the code. To review a family of HCPCS codes at once, search by description and read `addedDate` and `lastValidDate` on each row. Search the descriptor's drug or service name for a current code. `C9027` and `J9271` are both "Injection, pembrolizumab, 1 mg"; `C9027` is terminated and `J9271` is billable.
 
 ### Drug name → product → NDCs
 
 1. name_to_rxcui mixes ingredients, combinations, and products; each hit's `conceptType` says which. Keep the `SCD` (generic product) and `SBD` (branded product) hits: "metformin" returns `6809` (`IN`) and `285129` (`MIN`) ahead of products such as `860975` (`SCD`). To narrow by strength, search RXNORM with the chapter set to `SCD` or `SBD`; a row's chapter is its term type. "metformin 500 MG" with chapter `SCD` returns `861007` "metformin hydrochloride 500 MG Oral Tablet", alongside combination products that contain it.
 2. NDCs sit on products: an ingredient such as `6809` returns none.
+   To find brands for an ingredient, pass its RXCUI to `rxcui_to_brands`. It collects brands from the products linked to that ingredient, including combination products. An empty result means the bundled product links yielded no brand.
 3. rxcui_to_ndc returns 11-digit NDCs without hyphens. `medcode_get_code` decodes that form, and the label's hyphenated form, back to the product.
 
 ### Drug class → member drugs

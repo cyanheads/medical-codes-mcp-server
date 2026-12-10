@@ -1,6 +1,6 @@
 # medical-codes-mcp-server - Directory Structure
 
-Generated on: 2026-11-16 10:58:48
+Generated on: 2026-12-10 10:19:22
 
 ```text
 medical-codes-mcp-server/
@@ -226,6 +226,7 @@ medical-codes-mcp-server/
 │       ├── hierarchy-traversal.test.ts
 │       ├── input-aliases.test.ts
 │       ├── medcode-tools.test.ts
+│       ├── rxnorm-brands.test.ts
 │       ├── rxnorm-output.test.ts
 │       └── strict-inputs.test.ts
 ├── .dockerignore

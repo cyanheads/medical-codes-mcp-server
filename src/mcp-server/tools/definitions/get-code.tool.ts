@@ -9,11 +9,8 @@
  * @module mcp-server/tools/definitions/get-code.tool
  */
 
-import { Buffer } from 'node:buffer';
-
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { DEFAULT_OUTLINE_BUDGET_BYTES } from '@cyanheads/mcp-ts-core/utils';
 
 import {
   CodeIndexService,
@@ -32,9 +29,14 @@ import {
   overlongReason,
   quoteValue,
 } from '@/services/code-index/echo.js';
-import { SYSTEM_IDS, SYSTEM_LABELS, type SystemId } from '@/services/code-index/types.js';
-import { literal, renderCodeBlock, renderCodeLine } from './_render.js';
-import { nonBlankString } from './_schema.js';
+import {
+  type CodeRow,
+  SYSTEM_IDS,
+  SYSTEM_LABELS,
+  type SystemId,
+} from '@/services/code-index/types.js';
+import { literal, renderCodeBlock, renderCodeLine, renderHcpcsDates } from './_render.js';
+import { hcpcsCodeDates, nonBlankString } from './_schema.js';
 
 const SOURCE_URL =
   'https://github.com/cyanheads/medical-codes-mcp-server/blob/main/src/mcp-server/tools/definitions/get-code.tool.ts';
@@ -45,6 +47,7 @@ const FORCED_NDC_NOTE =
 
 const DecodedCodeSchema = z
   .object({
+    ...hcpcsCodeDates,
     system: z
       .string()
       .describe(
@@ -145,20 +148,10 @@ const NotFoundCodeSchema = z
 type FoundCode = z.infer<typeof FoundCodeSchema>;
 type NotFoundCode = z.infer<typeof NotFoundCodeSchema>;
 
-/**
- * The most either surface of one reply carries — the serialized
- * `structuredContent`, and the `content[]` text — in UTF-8 bytes. A batch past it
- * is answered in request order up to the budget and the rest named in `deferred`.
- */
-const REPLY_BUDGET_BYTES = DEFAULT_OUTLINE_BUDGET_BYTES;
-
-const DEFERRED_INSTRUCTION = `Not processed: this reply reached its ${REPLY_BUDGET_BYTES.toLocaleString('en-US')}-byte budget. Re-call medcode_get_code with these as \`codes\` and the same \`system\` and \`includeHierarchy\`, until no codes are deferred.`;
-
-const utf8Bytes = (text: string) => Buffer.byteLength(text, 'utf8');
-
 /** A found code's content[] block — everything format() writes for it. */
 function renderFound(c: FoundCode): string {
   const lines = renderCodeBlock(c);
+  lines.push(renderHcpcsDates(c));
   if (c.source) lines.push(`**Resolved via:** ${c.source}`);
   // A text-only client has no structuredContent to read alsoInSystems from,
   // and without this line the one meaning it was handed reads as the only one.
@@ -175,7 +168,7 @@ function renderFound(c: FoundCode): string {
     lines.push(`**Parent:** ${c.parent === null ? '(none — root)' : literal(c.parent)}`);
   if (c.children !== undefined) {
     lines.push(`**Children (${c.children.length}):**`);
-    for (const k of c.children) lines.push(renderCodeLine(k));
+    for (const child of c.children) lines.push(renderCodeLine(child, renderHcpcsDates(child)));
   }
   if (c.childrenTruncated !== undefined) {
     // medcode_browse_hierarchy lists only ICD-10-PCS sections, never a table row's
@@ -199,125 +192,13 @@ function renderNotFound(n: NotFoundCode): string {
   return `- **${literal(n.code)}**: ${literal(n.reason)}${cands}`;
 }
 
-const notFoundHeading = (count: number) => `### Not found (${count})`;
-const deferredHeading = (count: number) => `### Deferred (${count})`;
-const renderDeferredCode = (code: string) => `- **${literal(code)}**`;
-
-/**
- * Summed sizes of the found codes and misses a reply holds, in UTF-8 bytes: their
- * JSON, and their content[] blocks or lines. A miss's line is counted with the line
- * break before it.
- */
-interface EntryBytes {
-  foundCount: number;
-  foundJson: number;
-  foundText: number;
-  missCount: number;
-  missJson: number;
-  missText: number;
-}
-
-/**
- * A run of deferred codes' size: its count, its JSON strings, and its content[]
- * lines, each with the line break before it.
- */
-interface DeferredBytes {
-  count: number;
-  json: number;
-  text: number;
-}
-
-const NO_ENTRIES: EntryBytes = {
-  foundCount: 0,
-  foundJson: 0,
-  foundText: 0,
-  missCount: 0,
-  missJson: 0,
-  missText: 0,
-};
-const NO_DEFERRED: DeferredBytes = { count: 0, json: 0, text: 0 };
-
-/** `bytes` with one input's entries added, each measured once. */
-function addEntries(
-  bytes: EntryBytes,
-  found: readonly FoundCode[],
-  notFound: readonly NotFoundCode[],
-): EntryBytes {
-  const next = { ...bytes };
-  for (const c of found) {
-    next.foundCount++;
-    next.foundJson += utf8Bytes(JSON.stringify(c));
-    next.foundText += utf8Bytes(renderFound(c));
-  }
-  for (const n of notFound) {
-    next.missCount++;
-    next.missJson += utf8Bytes(JSON.stringify(n));
-    next.missText += 1 + utf8Bytes(renderNotFound(n));
-  }
-  return next;
-}
-
-const EMPTY_REPLY_JSON = utf8Bytes('{"found":[],"notFound":[]}');
-const DEFERRED_KEY_JSON = utf8Bytes(',"deferred":[]');
-const DEFERRED_INSTRUCTION_BYTES = utf8Bytes(DEFERRED_INSTRUCTION);
-
-/**
- * Whether a reply of `entries` with `deferred` appended fits the budget on both
- * surfaces. The structure around the entries — JSON brackets and commas, the blank
- * line between content[] sections, the Not found and Deferred headings with their
- * counts, the re-call instruction — is added exactly as JSON.stringify and format()
- * write it, so the size judged here is the size the caller receives (format()'s
- * closing trim() can only shorten the text).
- */
-function replyFits(entries: EntryBytes, deferred: DeferredBytes): boolean {
-  const commas = (count: number) => Math.max(0, count - 1);
-  let json =
-    EMPTY_REPLY_JSON +
-    entries.foundJson +
-    commas(entries.foundCount) +
-    entries.missJson +
-    commas(entries.missCount);
-  let text = entries.foundText;
-  let sections = entries.foundCount;
-  if (entries.missCount > 0) {
-    text += utf8Bytes(notFoundHeading(entries.missCount)) + entries.missText;
-    sections++;
-  }
-  if (deferred.count > 0) {
-    json += DEFERRED_KEY_JSON + deferred.json + commas(deferred.count);
-    text +=
-      utf8Bytes(deferredHeading(deferred.count)) + 1 + DEFERRED_INSTRUCTION_BYTES + deferred.text;
-    sections++;
-  }
-  text += 2 * commas(sections);
-  return json <= REPLY_BUDGET_BYTES && text <= REPLY_BUDGET_BYTES;
-}
-
-/**
- * Each input code paired with the size of the inputs after it, measured as
- * `deferred` would carry and render them — each as {@link echoValue} echoes it.
- * Built back to front in one pass.
- */
-function withTails(codes: readonly string[]): { code: string; after: DeferredBytes }[] {
-  let after = NO_DEFERRED;
-  const paired: { code: string; after: DeferredBytes }[] = [];
-  for (const code of codes.toReversed()) {
-    paired.push({ code, after });
-    const echoed = echoValue(code);
-    after = {
-      count: after.count + 1,
-      json: after.json + utf8Bytes(JSON.stringify(echoed)),
-      text: after.text + 1 + utf8Bytes(renderDeferredCode(echoed)),
-    };
-  }
-  return paired.reverse();
-}
-
 export const getCodeTool = tool('medcode_get_code', {
   title: 'Get Medical Code',
-  description: `Decode one or more US medical codes to their official descriptions across ICD-10-CM (diagnoses), ICD-10-PCS (inpatient procedures), HCPCS Level II (supplies/drugs/services), and RxNorm (drugs, by RXCUI). Also decodes a National Drug Code (NDC) directly to its RxNorm product offline, tagged \`source: "NDC"\` — hyphenated in an FDA segment configuration (4-4-2, 5-3-2, 5-4-1, or the 11-digit 5-4-2) or as bare 10/11 digits; any other segment widths are malformed and stay unresolved. Auto-detects the system from each code's shape, and a code written in ICD-10-CM dotted form (\`A01.00\`) resolves to ICD-10-CM; pass an explicit \`system\` only when a value is genuinely ambiguous. Accepts 1–50 codes and returns partial success: resolved codes in \`found\`, unresolved in \`notFound\` with a per-code reason, so one bad code never fails the batch. Each reply holds \`structuredContent\` and the text to ${REPLY_BUDGET_BYTES.toLocaleString('en-US')} bytes apiece: codes are decoded in request order, and once one has resolved, a code that would carry the reply past that budget is returned unprocessed in \`deferred\` with every code after it, each as sent — trimmed when its padding alone carries it past ${ECHO_MAX_CHARS} characters, and cut to its first ${ECHO_MAX_CHARS} trimmed characters and \`…\` when it is longer than that once trimmed — re-call with \`codes\` set to \`deferred\` and the same \`system\` and \`includeHierarchy\` until no \`deferred\` comes back. Three kinds of code are never deferred and can carry a reply past the budget: the first code that resolves, returned whole; the codes before it; and the unresolved codes after the last one that resolves, so a re-call always holds a code that resolves. Only a batch where nothing resolves fails: with ambiguous_system and \`candidateSystems\` when every code exists in more than one bundled system, otherwise with no_codes_found. Set \`includeHierarchy\` to attach each code's parent and immediate children (with a \`childrenTruncated\` flag when a code has more children than the cap returns — walk the full set via medcode_map_codes, or medcode_browse_hierarchy outside ICD-10-PCS); an ICD-10-PCS table row's children are the complete codes that begin with it. The resolved \`system\` is echoed on every result for chaining into a billability check or a medcode_map_codes parents/children walk; a bare integer that resolves nowhere is named as a possible CPT / HCPCS Level I code, which is out of scope, except a bare 10/11-digit one, which is named as an NDC no bundled drug maps to; a value in ICD-9-CM form — a dotted all-digit code (\`250.00\`, \`00.1\`) or an external-cause code (\`E880.9\`) — resolves in no bundled system and is named as ICD-9-CM, which is not bundled; an ICD-10-PCS section value from medcode_browse_hierarchy (\`0\`) looked up under system ICD10PCS is named as a section, not a code; a code string that also exists in another bundled system carries \`alsoInSystems\` naming it, so a single answer to a colliding code is never mistaken for the only one.`,
+  description: `Decode one or more US medical codes to their official descriptions across ICD-10-CM (diagnoses), ICD-10-PCS (inpatient procedures), HCPCS Level II (supplies/drugs/services), and RxNorm (drugs, by RXCUI). Also decodes a National Drug Code (NDC) directly to its RxNorm product offline, tagged \`source: "NDC"\` — hyphenated in an FDA segment configuration (4-4-2, 5-3-2, 5-4-1, or the 11-digit 5-4-2) or as bare 10/11 digits; any other segment widths are malformed and stay unresolved. Auto-detects the system from each code's shape, and a code written in ICD-10-CM dotted form (\`A01.00\`) resolves to ICD-10-CM; pass an explicit \`system\` only when a value is genuinely ambiguous. Accepts 1–50 codes and returns partial success: resolved codes in \`found\`, unresolved in \`notFound\` with a per-code reason, so one bad code never fails the batch. Every input is processed in request order. Only a batch where nothing resolves fails: with ambiguous_system and \`candidateSystems\` when every code exists in more than one bundled system, otherwise with no_codes_found. Set \`includeHierarchy\` to attach each code's parent and immediate children (with a \`childrenTruncated\` flag when a code has more children than the cap returns — walk the full set via medcode_map_codes, or medcode_browse_hierarchy outside ICD-10-PCS); an ICD-10-PCS table row's children are the complete codes that begin with it. The resolved \`system\` is echoed on every result for chaining into a billability check or a medcode_map_codes parents/children walk; a bare integer that resolves nowhere is named as a possible CPT / HCPCS Level I code, which is out of scope, except a bare 10/11-digit one, which is named as an NDC no bundled drug maps to; a value in ICD-9-CM form — a dotted all-digit code (\`250.00\`, \`00.1\`) or an external-cause code (\`E880.9\`) — resolves in no bundled system and is named as ICD-9-CM, which is not bundled; an ICD-10-PCS section value from medcode_browse_hierarchy (\`0\`) looked up under system ICD10PCS is named as a section, not a code; a code string that also exists in another bundled system carries \`alsoInSystems\` naming it, so a single answer to a colliding code is never mistaken for the only one.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   sourceUrl: SOURCE_URL,
+
+  inputAliases: { code: 'codes' },
 
   input: z.object({
     codes: z
@@ -348,12 +229,6 @@ export const getCodeTool = tool('medcode_get_code', {
     notFound: z
       .array(NotFoundCodeSchema)
       .describe('Codes that did not resolve, with per-code reasons.'),
-    deferred: z
-      .array(z.string())
-      .optional()
-      .describe(
-        `Input codes not processed because the reply reached its byte budget, in request order, each as sent — trimmed when its padding alone carries it past ${ECHO_MAX_CHARS} characters, and its first ${ECHO_MAX_CHARS} trimmed characters and "…" when it is longer than that once trimmed, which a re-call misses with the notFound entry this call would have given it. Re-call with these as codes and the same system and includeHierarchy, until no deferred comes back. Absent when every code was processed.`,
-      ),
   }),
 
   errors: [
@@ -374,6 +249,9 @@ export const getCodeTool = tool('medcode_get_code', {
 
   handler(input, ctx) {
     const svc = getCodeIndexService();
+    const decode = input.includeHierarchy
+      ? (row: CodeRow) => svc.getByCodeWithHierarchy(row)
+      : CodeIndexService.project;
     const found: FoundCode[] = [];
     const notFound: NotFoundCode[] = [];
     // Bare integers that resolved nowhere — each likely a CPT / HCPCS Level I code.
@@ -394,7 +272,7 @@ export const getCodeTool = tool('medcode_get_code', {
     const overlong: string[] = [];
 
     /** Decode one input, adding its entries to `found` or `notFound`. */
-    const decodeInto = (raw: string, found: FoundCode[], notFound: NotFoundCode[]): void => {
+    const decodeInto = (raw: string): void => {
       // Longer than any code, RXCUI, or NDC once trimmed: not looked up at all, and
       // echoed cut, with no second copy in the reason.
       if (isOverlong(raw)) {
@@ -408,8 +286,7 @@ export const getCodeTool = tool('medcode_get_code', {
       if (!input.system) {
         const ndc = svc.getByNdc(raw);
         if (ndc.kind === 'found') {
-          for (const row of ndc.rows)
-            found.push({ ...CodeIndexService.project(row), source: 'NDC' });
+          for (const row of ndc.rows) found.push({ ...decode(row), source: 'NDC' });
           return;
         }
         if (ndc.kind === 'no_match') {
@@ -493,64 +370,19 @@ export const getCodeTool = tool('medcode_get_code', {
           candidateSystems: result.systems,
         });
       } else {
-        const decoded = input.includeHierarchy
-          ? svc.getByCodeWithHierarchy(result.row)
-          : CodeIndexService.project(result.row);
         found.push({
-          ...decoded,
+          ...decode(result.row),
           ...(result.alsoIn.length > 0 ? { alsoInSystems: result.alsoIn } : {}),
         });
       }
     };
 
-    /** Each input's entries by position, decoded once, when first needed. */
-    const decoded = new Map<number, { found: FoundCode[]; notFound: NotFoundCode[] }>();
-    const decodeAt = (i: number, raw: string) => {
-      let entry = decoded.get(i);
-      if (!entry) {
-        entry = { found: [], notFound: [] };
-        decodeInto(raw, entry.found, entry.notFound);
-        decoded.set(i, entry);
-      }
-      return entry;
-    };
-    /** Whether the input at `i` or any after it resolves. */
-    const resolvesFrom = (i: number) =>
-      input.codes.some((raw, j) => j >= i && decodeAt(j, raw).found.length > 0);
-
-    // Inputs are decoded in request order against the reply budget. Deferral starts
-    // only once a code has resolved — the first one returns whole however large it
-    // is, and a batch where nothing resolves reaches the errors below having seen
-    // every input — and an input is kept only if the reply still fits with it and
-    // with every input after it listed as deferred, so the reply returned when a
-    // later input stops the batch always fits. A remainder is deferred only if a
-    // code in it resolves: a re-call of misses alone would fail with no_codes_found
-    // or ambiguous_system instead of returning their entries, so the misses after
-    // the last code that resolves stay in this reply, past the budget if need be.
-    let entries = NO_ENTRIES;
-    let deferred: string[] | undefined;
-    for (const [i, { code: raw, after }] of withTails(input.codes).entries()) {
-      const entry = decodeAt(i, raw);
-      const next = addEntries(entries, entry.found, entry.notFound);
-      if (found.length > 0 && !replyFits(next, after) && resolvesFrom(i)) {
-        // The input's entries go, all of them together (an NDC's several products
-        // included). Anything decodeInto() noted for the error messages stays
-        // unread: those fire only when nothing resolved, and here something has.
-        // Each is handed back as echoed: a cut value, re-sent, misses with the
-        // same entry it would have here, so the pages add up to the single answer.
-        deferred = input.codes.slice(i).map(echoValue);
-        break;
-      }
-      found.push(...entry.found);
-      notFound.push(...entry.notFound);
-      entries = next;
-    }
+    for (const raw of input.codes) decodeInto(raw);
 
     ctx.log.info('Decoded codes', {
       requested: input.codes.length,
       found: found.length,
       notFound: notFound.length,
-      deferred: deferred?.length ?? 0,
     });
 
     if (found.length === 0) {
@@ -611,27 +443,16 @@ export const getCodeTool = tool('medcode_get_code', {
       );
     }
 
-    return { found, notFound, ...(deferred ? { deferred } : {}) };
+    return { found, notFound };
   },
 
-  // Sections — each found code's block, then the Not found and Deferred lists —
-  // sit a blank line apart. replyFits() sizes this exact composition, so a change
-  // here changes it too.
   format: (result) => {
     const sections = result.found.map(renderFound);
     if (result.notFound.length > 0)
       sections.push(
-        [notFoundHeading(result.notFound.length), ...result.notFound.map(renderNotFound)].join(
+        [`### Not found (${result.notFound.length})`, ...result.notFound.map(renderNotFound)].join(
           '\n',
         ),
-      );
-    if (result.deferred)
-      sections.push(
-        [
-          deferredHeading(result.deferred.length),
-          DEFERRED_INSTRUCTION,
-          ...result.deferred.map(renderDeferredCode),
-        ].join('\n'),
       );
     return [{ type: 'text', text: sections.join('\n\n').trim() }];
   },

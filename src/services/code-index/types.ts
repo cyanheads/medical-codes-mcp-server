@@ -57,7 +57,7 @@ export interface CodeRow {
   chapter: string | null;
   /** Storage form of the code — no dots, as it appears in the source order file. */
   code: string;
-  /** Effective date (YYYYMMDD) when known. NULL otherwise. */
+  /** HCPCS code added date (YYYYMMDD). NULL when absent or outside HCPCS. */
   effective: string | null;
   /**
    * 1 = non-billable header/category row (ICD-10-CM categories, HCPCS range

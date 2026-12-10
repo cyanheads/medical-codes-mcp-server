@@ -111,12 +111,16 @@ async function openDriver(dbPath: string): Promise<SqliteDb> {
 
 /** A decoded code with display form and derived flags, the shape tools return. */
 export interface DecodedCode {
+  /** CMS HCPCS code added date, independently of the action effective date. */
+  addedDate: string | null;
   /** Null when the code's system has no billing concept (see {@link SYSTEM_TRAITS}). */
   billable: boolean | null;
   chapter: string | null;
   code: string;
   description: string | null;
   header: boolean;
+  /** CMS HCPCS termination date, inclusive. Null when no date is on record. */
+  lastValidDate: string | null;
   shortDescription: string | null;
   system: SystemId;
 }
@@ -138,6 +142,7 @@ export interface CheckResult {
    */
   alsoIn?: SystemId[];
   code: string;
+  lastValidDate: string | null;
   /**
    * True on an `unknown` result whose value is a National Drug Code — one
    * `medcode_get_code` decodes to its RxNorm product, or a well-formed one no
@@ -411,6 +416,8 @@ export class CodeIndexService {
       billable: traits.billing ? isBillableNow(row, todayYyyymmdd()) : null,
       header: CodeIndexService.isHeader(row),
       chapter: row.chapter,
+      addedDate: row.system === 'HCPCS' && row.effective ? formatDate(row.effective) : null,
+      lastValidDate: row.system === 'HCPCS' && row.terminated ? formatDate(row.terminated) : null,
     };
   }
 
@@ -970,6 +977,7 @@ export class CodeIndexService {
           system: detected ?? 'ICD10CM',
           code: trimmed.toUpperCase(),
           status: 'unknown',
+          lastValidDate: null,
           ...(ndcWhyNot ? { ndc: true as const } : {}),
           whyNot,
         },
@@ -981,13 +989,17 @@ export class CodeIndexService {
     const [sys] = present;
     const row = sys ? this.getRow(code, sys) : null;
     if (!row)
-      return { kind: 'resolved', result: { system: sys ?? 'ICD10CM', code, status: 'unknown' } };
+      return {
+        kind: 'resolved',
+        result: { system: sys ?? 'ICD10CM', code, status: 'unknown', lastValidDate: null },
+      };
 
     // Identity + the cross-system disclosure, shared by all five verdicts — the
     // status is what differs between them, not who answered.
     const base = {
       system: row.system,
       code: displayCode(row.system, row.code),
+      lastValidDate: row.system === 'HCPCS' && row.terminated ? formatDate(row.terminated) : null,
       ...(alsoIn.length > 0 ? { alsoIn } : {}),
     };
 
@@ -1536,42 +1548,42 @@ export class CodeIndexService {
       }
       case 'rxcui_to_ingredients':
       case 'rxcui_to_brands': {
-        // Join each edge's target back to its RXNORM concept row so the hit carries
-        // the official RxNorm NAME. The edge's own `target_type` is a concept type
-        // (`IN`/`PIN`/`MIN` for ingredients, `BN` for brands), not a description, so
-        // it cannot stand in for one — it rides alongside as `conceptType`, which is
-        // what separates the substances of a combination product from the `MIN`
-        // grouping concept that names the combination itself.
         const rxcui = rxcuiOf(value);
         if (rxcui === null) return { kind: 'source_not_found' };
+        const source = this.getRow(rxcui, 'RXNORM');
+        if (!source) return { kind: 'source_not_found' };
+
         const rel = direction === 'rxcui_to_ingredients' ? 'has_ingredient' : 'has_tradename';
+        const throughProducts =
+          direction === 'rxcui_to_brands' &&
+          (source.chapter === 'IN' || source.chapter === 'PIN' || source.chapter === 'MIN');
+        // The bundle contains product relationships. Follow the ingredient edge
+        // in reverse and deduplicate brands shared by several linked products.
+        const targets = throughProducts
+          ? `SELECT DISTINCT brand.target, brand.target_type
+               FROM rxnorm_rel ingredient
+               JOIN rxnorm_rel brand ON brand.rxcui = ingredient.rxcui
+              WHERE ingredient.target = ? AND brand.rel = ? AND ingredient.rel = 'has_ingredient'`
+          : 'SELECT target, target_type FROM rxnorm_rel WHERE rxcui = ? AND rel = ?';
+        // The edge carries the target's term type. Its name comes from the concept row.
         const rows = this.db
           .query(
-            `SELECT r.rel AS rel, r.target AS target, r.target_type AS target_type, c.long_desc AS long_desc
-               FROM rxnorm_rel r
+            `SELECT r.target, r.target_type, c.long_desc
+               FROM (${targets}) r
                LEFT JOIN codes c ON c.system = 'RXNORM' AND c.code = r.target
-              WHERE r.rxcui = ? AND r.rel = ?
               ORDER BY r.target`,
           )
           .all(rxcui, rel) as {
           long_desc: string | null;
-          rel: string;
           target: string;
           target_type: string | null;
         }[];
-        // No edges of this relation. Only an RXCUI that is not a bundled concept
-        // is an unmapped source — every IN/PIN/MIN/BN concept legitimately has no
-        // ingredients of its own, and a generic product often has no branded form.
-        if (rows.length === 0)
-          return this.getRow(rxcui, 'RXNORM')
-            ? { kind: 'ok', resolvedSystem: 'RXNORM', hasMore: false, hits: [] }
-            : { kind: 'source_not_found' };
         return {
           kind: 'ok',
           resolvedSystem: 'RXNORM',
           hasMore: false,
           hits: rows.map((r) => ({
-            source: r.rel,
+            source: throughProducts ? 'has_ingredient / has_tradename' : rel,
             system: 'RXNORM' as const,
             value: r.target,
             ...(r.long_desc ? { description: r.long_desc } : {}),

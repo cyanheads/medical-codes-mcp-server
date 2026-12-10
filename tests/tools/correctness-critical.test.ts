@@ -381,15 +381,15 @@ describe('crosswalk completeness and known output defects', () => {
   });
 
   it('returns an empty result for a resolvable concept with no edges, on every direction', async () => {
-    // 161 decodes through medcode_get_code, so `no_mapping` — whose message is
-    // "No bundled code matches" and whose own recovery hint says a resolvable
-    // source with no edge is an empty result — would contradict both.
-    for (const direction of ['rxcui_to_ndc', 'rxcui_to_ingredients', 'rxcui_to_brands'] as const) {
+    // Both fixture ingredients decode. Aspirin has no linked brand, and
+    // acetaminophen itself carries neither a package nor ingredient edges.
+    for (const [from, direction] of [
+      ['161', 'rxcui_to_ndc'],
+      ['161', 'rxcui_to_ingredients'],
+      ['1191', 'rxcui_to_brands'],
+    ] as const) {
       const ctx = createMockContext({ errors: mapCodesTool.errors });
-      const out = await mapCodesTool.handler(
-        mapCodesTool.input.parse({ from: '161', direction }),
-        ctx,
-      );
+      const out = await mapCodesTool.handler(mapCodesTool.input.parse({ from, direction }), ctx);
       expect(out.hits).toEqual([]);
       expect(out.resolvedSystem).toBe('RXNORM');
 

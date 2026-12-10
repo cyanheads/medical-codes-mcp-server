@@ -88,13 +88,21 @@ function descriptionText(c: RenderableCode): string {
  * Render a decoded code as a single bullet line touching every field:
  * code, system, billable, header, chapter, description, shortDescription.
  */
-export function renderCodeLine(c: RenderableCode): string {
+export function renderCodeLine(c: RenderableCode, dates?: string): string {
   const short =
     c.shortDescription && c.shortDescription !== c.description
       ? ` _(short: ${literal(c.shortDescription)})_`
       : '';
   const chapter = c.chapter ? ` · chapter ${literal(c.chapter)}` : '';
-  return `- **${literal(c.code)}** (${label(c.system)}; ${flags(c)}${chapter}): ${descriptionText(c)}${short}`;
+  return `- **${literal(c.code)}** (${label(c.system)}; ${flags(c)}${chapter}${dates ? ` · ${dates}` : ''}): ${descriptionText(c)}${short}`;
+}
+
+/** Render the CMS code dates, with n/a for dates absent from the release. */
+export function renderHcpcsDates(dates: {
+  addedDate: string | null;
+  lastValidDate: string | null;
+}): string {
+  return `addedDate: ${dates.addedDate ?? 'n/a'}, lastValidDate: ${dates.lastValidDate ?? 'n/a'}`;
 }
 
 /** Render a decoded code as a heading block touching every field. */

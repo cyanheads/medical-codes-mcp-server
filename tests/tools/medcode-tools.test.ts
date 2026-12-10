@@ -19,13 +19,7 @@ import { mapCodesTool } from '@/mcp-server/tools/definitions/map-codes.tool.js';
 import { searchCodesTool } from '@/mcp-server/tools/definitions/search-codes.tool.js';
 import type { CodeIndexService } from '@/services/code-index/code-index-service.js';
 import { readCommonMark } from '../helpers/commonmark.ts';
-import {
-  type GetCodePage,
-  getCodePage,
-  REPLY_BUDGET_BYTES,
-  unbudgetedGetCode,
-  walkGetCode,
-} from '../helpers/get-code-pages.ts';
+import { getCodePage } from '../helpers/get-code-pages.ts';
 import { ensureIndex } from '../helpers/index-fixture.ts';
 
 /**
@@ -379,6 +373,7 @@ describe('auto-detection of a colliding code in ICD-10-CM display form', () => {
       status: 'valid_billable',
       billable: true,
       whyNot: null,
+      lastValidDate: null,
       alsoInSystems: ['HCPCS'],
     });
     const text = renderedText(result);
@@ -547,7 +542,7 @@ describe('medcode_map_codes', () => {
     const error = envelopeOf(result);
     expect(error.code).toBe(JsonRpcErrorCode.NotFound);
     expect(error.data?.reason).toBe('no_mapping');
-    const message = `No bundled code matches "${'x'.repeat(64)}…" (49,999 characters).`;
+    const message = `No bundled RxNorm drug name matches "${'x'.repeat(64)}…" (49,999 characters).`;
     expect(error.message).toBe(message);
     expect(renderedText(result)).toContain(message);
   });
@@ -897,180 +892,23 @@ describe('medcode_get_code — childrenTruncated (#16)', () => {
 });
 
 // https://github.com/cyanheads/medical-codes-mcp-server/issues/68
-describe('medcode_get_code — reply byte budget (#68)', () => {
-  // The heaviest fixture decode under includeHierarchy: ~0.8 KB on each surface.
-  const HEAVY = 'S8266';
-  const within = (page: GetCodePage) =>
-    page.contentBytes <= REPLY_BUDGET_BYTES && page.structuredBytes <= REPLY_BUDGET_BYTES;
-
-  it('holds a batch past the budget to it on both surfaces and defers the rest as sent', async () => {
-    const codes = Array.from({ length: 50 }, (_, i) => (i % 2 ? ` ${HEAVY} ` : HEAVY));
-    const page = await getCodePage({ codes, includeHierarchy: true });
-    expect(within(page)).toBe(true);
-    // The rest come back unprocessed, exactly as sent — whitespace included.
-    expect(page.deferred?.length).toBeGreaterThan(0);
-    expect(page.deferred).toEqual(codes.slice(codes.length - (page.deferred?.length ?? 0)));
-    expect(page.found).toHaveLength(codes.length - (page.deferred?.length ?? 0));
-    expect(page.notFound).toEqual([]);
-    // The text surface lists them, last, as sent, with the re-call instruction.
-    const heading = `### Deferred (${page.deferred?.length})`;
-    expect(page.text.lastIndexOf('\n## ')).toBeLessThan(page.text.indexOf(heading));
-    const section = page.text.slice(page.text.indexOf(heading)).split('\n');
-    expect(section[1]).toContain('the same `system` and `includeHierarchy`');
-    // One bullet per deferred code, each reading back exactly as sent.
-    const items = readCommonMark(section.slice(2).join('\n'))
-      .split('\n')
-      .filter((line) => line.startsWith('⟨strong⟩'));
-    expect(items).toEqual(page.deferred?.map((code) => `⟨strong⟩${code}⟨/strong⟩`));
+describe('medcode_get_code — batch outcomes', () => {
+  it('keeps hits, duplicate inputs, and misses in request order', async () => {
+    const codes = ['S8266', '0DT', 'ZZZ9', 'S8266', '11111-2222-33', 'A0100', '99999-8888-77'];
+    const result = await getCodePage({ codes, includeHierarchy: true });
+    expect(result.found.map(({ code }) => code)).toEqual(['S82.66', '0DT', 'S82.66', '198440']);
+    expect(result.notFound.map(({ code }) => code)).toEqual(['ZZZ9', 'A0100', '99999-8888-77']);
+    expect(result.text.match(/^## /gm)).toHaveLength(4);
+    expect(result.text).toContain('### Not found (3)');
   });
 
-  it('walks a mixed batch with duplicates, misses, and NDCs to the unbudgeted reply, in order', async () => {
-    const cycle = [
-      HEAVY,
-      '0DT',
-      HEAVY,
-      'ZZZ9',
-      HEAVY,
-      '11111-2222-33',
-      HEAVY,
-      'A0100',
-      HEAVY,
-      'A00',
-      '99999-8888-77',
-      HEAVY,
-      'T36',
-    ];
-    const args = {
-      codes: Array.from({ length: 50 }, (_, i) => cycle[i % cycle.length]!),
-      includeHierarchy: true,
-    };
-    const walk = await walkGetCode(args);
-    const reference = await unbudgetedGetCode(args, 'E11.9');
-    expect(walk.pages.length).toBeGreaterThan(1);
-    for (const page of walk.pages) expect(within(page)).toBe(true);
-    expect(walk.found).toEqual(reference.found);
-    expect(walk.notFound).toEqual(reference.notFound);
-    // A miss counts against the budget like any entry: once it is reached, misses
-    // past the cut are deferred, never decoded into notFound on that page.
-    const misses = new Set(reference.notFound.map((n) => n.code));
-    expect(walk.pages[0]?.deferred?.some((code) => misses.has(code))).toBe(true);
-    expect(walk.pages[0]?.notFound.length).toBeLessThan(reference.notFound.length);
-  });
-
-  /** A miss of `length` characters, `wide` of them four-byte, the rest `O`. */
-  const miss = (length: number, wide: number) => `${'😀'.repeat(wide)}${'O'.repeat(length - wide)}`;
-  /** The miss that adds `extra` bytes to each surface over a one-`O` miss, if one fits in 63 characters. */
-  const missFor = (extra: number) => {
-    for (let length = 1; length <= 63; length++) {
-      const left = extra - 2 * (length - 1);
-      if (left >= 0 && left % 6 === 0 && left / 6 <= length) return { length, wide: left / 6 };
-    }
-    return;
-  };
-  /** Small codes that resolve, each shifting a reply's size by its own amount. */
-  const FILLERS = [[], ['J0120'], ['I10'], ['E11.9'], ['E0110'], ['161'], ['0DTJ4ZZ']];
-
-  it('cuts exactly at the budget: a reply of 24,000 B is whole, one more byte defers', async () => {
-    // A miss's code is echoed in its `code` and its reason on both surfaces, so each
-    // character of an unshaped miss of up to 64 characters adds exactly twice its
-    // UTF-8 size to each: 2 B for `O`, 8 B for `😀`. Pad one behind a prefix of heavy
-    // codes until the larger surface lands on the budget, with a code that resolves
-    // after it deferred, so the Deferred section is measured too. A miss is echoed
-    // whole only up to 64 characters, so four-byte characters carry the room a longer
-    // run of `O` once did, a smaller code that resolves takes up the rest, and the
-    // miss stays under 64 for the one character more.
-    const tail = HEAVY;
-    let found: { length: number; prefix: string[]; wide: number } | undefined;
-    for (let count = 28; count > 20 && !found; count--) {
-      for (const filler of FILLERS) {
-        const prefix = [...Array.from({ length: count }, () => HEAVY), ...filler];
-        const probe = await getCodePage({ codes: [...prefix, 'O', tail], includeHierarchy: true });
-        if (JSON.stringify(probe.deferred) !== JSON.stringify([tail])) continue;
-        const fit = missFor(
-          REPLY_BUDGET_BYTES - Math.max(probe.contentBytes, probe.structuredBytes),
-        );
-        if (fit) {
-          found = { prefix, ...fit };
-          break;
-        }
-      }
-    }
-    expect(found).toBeDefined();
-    const { prefix, length, wide } = found!;
-
-    const atBudget = await getCodePage({
-      codes: [...prefix, miss(length, wide), tail],
-      includeHierarchy: true,
-    });
-    expect(atBudget.deferred).toEqual([tail]);
-    expect(Math.max(atBudget.contentBytes, atBudget.structuredBytes)).toBe(REPLY_BUDGET_BYTES);
-    expect(atBudget.notFound.map((n) => n.code)).toEqual([miss(length, wide)]);
-
-    const over = await getCodePage({
-      codes: [...prefix, miss(length + 1, wide), tail],
-      includeHierarchy: true,
-    });
-    expect(over.deferred).toEqual([miss(length + 1, wide), tail]);
-    expect(over.found).toEqual(atBudget.found);
-    expect(over.notFound).toEqual([]);
-    expect(within(over)).toBe(true);
-  });
-
-  it('cuts exactly at the budget where content[] is the larger surface, with each deferred line counted', async () => {
-    // content[] writes a miss's edge spaces as `&#32;`, five bytes to JSON's one, so a
-    // dozen misses padded with them carry the text past structuredContent, and the
-    // text side of the fit decides the cut. The tuned miss is followed by two codes
-    // that resolve, both deferred: each Deferred bullet starts its own line, and those
-    // two line breaks outweigh the two bytes one more `O` adds, so a fit that left
-    // them uncounted would keep that `O` past the budget.
-    const tail = [HEAVY, HEAVY];
-    const spaced = Array.from({ length: 12 }, (_, i) => `${' '.repeat(30)}Z${i}${' '.repeat(30)}`);
-    let found: { length: number; prefix: string[]; wide: number } | undefined;
-    for (let count = 26; count > 10 && !found; count--) {
-      for (const filler of FILLERS) {
-        const prefix = [...Array.from({ length: count }, () => HEAVY), ...spaced, ...filler];
-        const probe = await getCodePage({
-          codes: [...prefix, 'O', ...tail],
-          includeHierarchy: true,
-        });
-        if (JSON.stringify(probe.deferred) !== JSON.stringify(tail)) continue;
-        if (probe.contentBytes <= probe.structuredBytes) continue;
-        const fit = missFor(REPLY_BUDGET_BYTES - probe.contentBytes);
-        if (fit) {
-          found = { prefix, ...fit };
-          break;
-        }
-      }
-    }
-    expect(found).toBeDefined();
-    const { prefix, length, wide } = found!;
-
-    const atBudget = await getCodePage({
-      codes: [...prefix, miss(length, wide), ...tail],
-      includeHierarchy: true,
-    });
-    expect(atBudget.deferred).toEqual(tail);
-    expect(atBudget.contentBytes).toBe(REPLY_BUDGET_BYTES);
-    expect(atBudget.structuredBytes).toBeLessThan(REPLY_BUDGET_BYTES);
-    expect(atBudget.notFound.map((n) => n.code)).toEqual([...spaced, miss(length, wide)]);
-
-    const over = await getCodePage({
-      codes: [...prefix, miss(length + 1, wide), ...tail],
-      includeHierarchy: true,
-    });
-    expect(over.deferred).toEqual([miss(length + 1, wide), ...tail]);
-    expect(over.found).toEqual(atBudget.found);
-    expect(over.notFound.map((n) => n.code)).toEqual(spaced);
-    expect(within(over)).toBe(true);
-  });
-
-  it('defers an NDC that decodes to several products as one input', async () => {
+  it('keeps every product when an NDC decodes to multiple products', async () => {
     const twoProducts = '22222-3333-44';
     const first = svc.getByNdc('11111-2222-33');
     const second = svc.getByNdc('0904-5161-60');
     if (first.kind !== 'found' || second.kind !== 'found') throw new Error('fixture NDCs missing');
     // The bundled index maps no NDC to more than one product, so the lookup is
-    // stubbed at the service seam; the handler's budget loop runs unmodified.
+    // stubbed at the service seam; the handler decodes the whole batch.
     const real = svc.getByNdc.bind(svc);
     const spy = vi
       .spyOn(svc, 'getByNdc')
@@ -1080,116 +918,32 @@ describe('medcode_get_code — reply byte budget (#68)', () => {
           : real(raw),
       );
     try {
-      // Heavy codes, then misses whose total length tunes the room left, then the NDC.
-      // A miss is echoed whole only up to 64 characters, so the length is spread over
-      // misses of at most 64 each.
-      const misses = (length: number) =>
-        Array.from({ length: Math.ceil(length / 64) }, (_, i) =>
-          'O'.repeat(Math.min(64, length - i * 64)),
-        );
-      const page = (count: number, length: number) =>
-        getCodePage({
-          codes: [...Array.from({ length: count }, () => HEAVY), ...misses(length), twoProducts],
-          includeHierarchy: true,
-        });
-      let count = 28;
-      while ((await page(count, 1)).deferred) count--;
-      // Lengthen the misses until the NDC no longer fits: `lo` keeps it, `hi` cuts it.
-      let lo = 1;
-      let hi = 2;
-      // The heavy prefix leaves under 1 KB of room, so the cut comes before 1,024
-      // characters, which 16 misses carry, inside the 50-code batch.
-      while (hi < 1024 && !(await page(count, hi)).deferred) [lo, hi] = [hi, hi * 2];
-      expect((await page(count, hi)).deferred).toBeDefined();
-      while (hi - lo > 1) {
-        const mid = (lo + hi) >> 1;
-        if ((await page(count, mid)).deferred) hi = mid;
-        else lo = mid;
-      }
-      const kept = await page(count, lo);
-      const cut = await page(count, hi);
-      expect(kept.found.slice(-2).map((f) => f.code)).toEqual(['198440', '1049640']);
-      // One character more and both products move to deferred together, as the one NDC.
-      expect(cut.deferred).toEqual([twoProducts]);
-      expect(cut.found.filter((f) => f.system === 'RXNORM')).toEqual([]);
-      expect(cut.notFound.map((n) => n.code)).toEqual(misses(hi));
-      expect(within(kept) && within(cut)).toBe(true);
+      const result = await getCodePage({
+        codes: [...Array.from({ length: 48 }, () => 'S8266'), 'ZZZ9', twoProducts],
+        includeHierarchy: true,
+      });
+      expect(result.found).toHaveLength(50);
+      expect(result.found.slice(-2)).toMatchObject([
+        { code: '198440', source: 'NDC', addedDate: null, lastValidDate: null },
+        { code: '1049640', source: 'NDC', addedDate: null, lastValidDate: null },
+      ]);
+      expect(result.notFound.map(({ code }) => code)).toEqual(['ZZZ9']);
+      expect(result.text.match(/Resolved via:\*\* NDC/g)).toHaveLength(2);
     } finally {
       spy.mockRestore();
     }
   });
 
-  it('never defers before a code resolves, so the error paths see every input', async () => {
-    // Forty-nine misses alone outweigh the budget; deferral starts only once a code
-    // resolves, so they all come back in notFound beside the one that does. A miss is
-    // echoed whole only up to 64 characters, so each is 62 four-byte characters and a
-    // digit or two, about 0.6 KB per surface.
-    const misses = Array.from({ length: 49 }, (_, i) => `${'😀'.repeat(62)}${i}`);
-    const page = await getCodePage({ codes: [...misses, 'E11.9'] });
-    expect(page.structuredBytes).toBeGreaterThan(REPLY_BUDGET_BYTES);
-    expect(page.deferred).toBeUndefined();
-    expect(page.notFound.map((n) => n.code)).toEqual(misses);
-    expect(page.found.map((f) => f.code)).toEqual(['E11.9']);
-
-    const err = await caught(() =>
+  it('processes 50 misses before returning no_codes_found', async () => {
+    const misses = Array.from({ length: 50 }, (_, i) => `${'😀'.repeat(62)}${i}`);
+    const error = await caught(() =>
       getCodeTool.handler(
-        getCodeTool.input.parse({ codes: [...misses, `${'😀'.repeat(62)}x`] }),
+        getCodeTool.input.parse({ codes: misses }),
         createMockContext({ errors: getCodeTool.errors }),
       ),
     );
-    expect(err.data?.reason).toBe('no_codes_found');
-    expect(err.message).toContain('None of the 50 requested code(s)');
-  });
-
-  it('never defers a remainder that holds no code that resolves, so no re-call fails', async () => {
-    // Heavy codes fill the reply to near the budget, then misses follow. Deferring
-    // the misses past the cut would hand the caller a re-call where nothing resolves,
-    // which fails with no_codes_found instead of returning their notFound entries.
-    const misses = Array.from({ length: 26 }, (_, i) => `${'O'.repeat(40)}${i}`);
-    const heavy = Array.from({ length: 24 }, () => HEAVY);
-    expect(within(await getCodePage({ codes: heavy, includeHierarchy: true }))).toBe(true);
-    const trailing = await getCodePage({ codes: [...heavy, ...misses], includeHierarchy: true });
-    expect(trailing.deferred).toBeUndefined();
-    expect(trailing.found).toHaveLength(heavy.length);
-    expect(trailing.notFound.map((n) => n.code)).toEqual(misses);
-    // The misses after the last code that resolves carry the reply past the budget.
-    expect(trailing.structuredBytes).toBeGreaterThan(REPLY_BUDGET_BYTES);
-
-    // An ambiguous remainder alone would fail with ambiguous_system the same way.
-    const ambiguous = await getCodePage({
-      codes: [...heavy, ...Array.from({ length: 26 }, () => 'A0100')],
-      includeHierarchy: true,
-    });
-    expect(ambiguous.deferred).toBeUndefined();
-    expect(ambiguous.notFound).toHaveLength(26);
-    expect(ambiguous.notFound.every((n) => n.reason.includes('matches multiple systems'))).toBe(
-      true,
-    );
-
-    // With a code that resolves after the misses, the cut still falls among them,
-    // and the walk returns what one unbudgeted pass would.
-    const args = {
-      codes: [...heavy, ...misses.slice(0, 16), HEAVY, ...misses.slice(16, 25)],
-      includeHierarchy: true,
-    };
-    const walk = await walkGetCode(args);
-    expect(walk.pages.length).toBeGreaterThan(1);
-    expect(walk.pages[0]?.deferred?.[0]).toMatch(/^OOO/);
-    expect(within(walk.pages[0]!)).toBe(true);
-    const reference = await unbudgetedGetCode(args, 'E11.9');
-    expect(walk.found).toEqual(reference.found);
-    expect(walk.notFound).toEqual(reference.notFound);
-  });
-
-  it('answers a batch under the budget with no deferred field', async () => {
-    const page = await getCodePage({
-      codes: Array.from({ length: 20 }, () => HEAVY),
-      includeHierarchy: true,
-    });
-    expect(within(page)).toBe(true);
-    expect(page.found).toHaveLength(20);
-    expect('deferred' in page.structured).toBe(false);
-    expect(page.text).not.toContain('### Deferred');
+    expect(error.data?.reason).toBe('no_codes_found');
+    expect(error.message).toContain('None of the 50 requested code(s)');
   });
 });
 
@@ -1626,11 +1380,11 @@ describe('medcode_map_codes — a bare integer that resolves nowhere', () => {
     },
   );
 
-  it('keeps the generic miss on name_to_rxcui, which reads the value as a name', async () => {
+  it('reads a bare integer as a drug name on name_to_rxcui', async () => {
     const err = await mapEnvelope({ from: '43239', direction: 'name_to_rxcui' });
     expect(err.data?.reason).toBe('no_mapping');
-    expect(err.message).toBe('No bundled code matches "43239".');
-    expect(err.data?.recovery?.hint).toBe(declaredRecovery(mapCodesTool, 'no_mapping'));
+    expect(err.message).toBe('No bundled RxNorm drug name matches "43239".');
+    expect(err.data?.recovery?.hint).toContain('medcode_search_codes with system RXNORM');
   });
 
   it('reads the value as an NDC spelling on ndc_to_rxcui, with no CPT sentence', async () => {
@@ -1989,8 +1743,8 @@ describe('a value in ICD-9-CM form that resolves nowhere', () => {
 
   it('keeps name_to_rxcui reading the value as a drug name', async () => {
     const err = await mapEnvelope({ from: '119.1', direction: 'name_to_rxcui' });
-    expect(err.message).toBe('No bundled code matches "119.1".');
-    expect(err.data?.recovery?.hint).toBe(declaredRecovery(mapCodesTool, 'no_mapping'));
+    expect(err.message).toBe('No bundled RxNorm drug name matches "119.1".');
+    expect(err.data?.recovery?.hint).toContain('medcode_search_codes with system RXNORM');
   });
 
   it('carries it on the get_code notFound entry, on both surfaces', async () => {
@@ -2509,8 +2263,10 @@ describe('a HCPCS code before and after its last valid date', () => {
       status: 'valid_billable',
       billable: true,
       whyNot,
+      lastValidDate: '2019-12-31',
     });
     const text = contentText(result);
+    expect(text).toContain('**lastValidDate:** 2019-12-31');
     expect(text).toContain('**Status:** ✅ Valid and billable');
     expect(text).toContain(whyNot);
   });

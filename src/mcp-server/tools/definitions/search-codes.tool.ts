@@ -11,8 +11,8 @@ import { getCodeIndexService, MAX_QUERY_TERMS } from '@/services/code-index/code
 import { ECHO_MAX_CHARS, echoValue, quoteValue } from '@/services/code-index/echo.js';
 import { SYSTEM_IDS, SYSTEM_LABELS, SYSTEM_TRAITS } from '@/services/code-index/types.js';
 import { encodeNextCursor, resolvePage } from './_pagination.js';
-import { literal, renderCodeLine } from './_render.js';
-import { nonBlankString } from './_schema.js';
+import { literal, renderCodeLine, renderHcpcsDates } from './_render.js';
+import { hcpcsCodeDates, nonBlankString } from './_schema.js';
 
 const SOURCE_URL =
   'https://github.com/cyanheads/medical-codes-mcp-server/blob/main/src/mcp-server/tools/definitions/search-codes.tool.ts';
@@ -88,6 +88,7 @@ export const searchCodesTool = tool('medcode_search_codes', {
               .describe(
                 'True when the code is a billable leaf. False for headers/categories, non-billable codes, and HCPCS codes whose last valid date has passed. Null when the system has no billing concept (RxNorm).',
               ),
+            ...hcpcsCodeDates,
             header: z.boolean().describe('True when the code is a non-billable category/header.'),
             chapter: z
               .string()
@@ -217,7 +218,7 @@ export const searchCodesTool = tool('medcode_search_codes', {
       return [{ type: 'text', text: 'No codes on this page.' }];
     }
     const lines: string[] = [`## ${result.codes.length} matching code(s)`, ''];
-    for (const c of result.codes) lines.push(renderCodeLine(c));
+    for (const code of result.codes) lines.push(renderCodeLine(code, renderHcpcsDates(code)));
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });

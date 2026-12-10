@@ -189,7 +189,7 @@ describe('the caller-value echo bound', () => {
     expect(quoteValue(row.value)).toBe(row.quote);
   });
 
-  // An echo re-sent — a cut `deferred` value among them — echoes, and misses, as itself.
+  // A re-sent echo is echoed and missed as itself.
   it.each(Object.entries(ROWS))('echoes %s idempotently', (_name, { value }) => {
     expect(echoValue(echoValue(value))).toBe(echoValue(value));
     expect(isOverlong(echoValue(value))).toBe(isOverlong(value));

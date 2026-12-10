@@ -538,7 +538,7 @@ describe('a HCPCS termination date is read against today', () => {
       for (const system of [undefined, 'HCPCS'] as const) {
         expect(svc.checkCode('K0552', system)).toEqual({
           kind: 'resolved',
-          result: { system: 'HCPCS', code: 'K0552', status, whyNot },
+          result: { system: 'HCPCS', code: 'K0552', status, whyNot, lastValidDate: '2019-12-31' },
         });
       }
       const decoded = svc.getByCode('K0552');
@@ -562,7 +562,7 @@ describe('a HCPCS termination date is read against today', () => {
       at(now, () => {
         expect(svc.checkCode('J0120')).toEqual({
           kind: 'resolved',
-          result: { system: 'HCPCS', code: 'J0120', status: 'valid_billable' },
+          result: { system: 'HCPCS', code: 'J0120', status: 'valid_billable', lastValidDate: null },
         });
         expect(svc.checkCode('E11')).toMatchObject({ result: { status: 'valid_header' } });
         const header = svc.searchFts('diabetes', { limit: 50, billableOnly: true }).codes;
@@ -1120,11 +1120,14 @@ describe('mapCode (RxNorm drug directions)', () => {
     expect(svc.mapCode('99999-8888-77', 'ndc_to_rxcui').kind).toBe('source_not_found');
   });
   it('ok-empty for a resolvable concept with no packages and no edges', () => {
-    // 161 is an ingredient concept: no NDC packages, no ingredient or brand edges
-    // of its own. It is still a bundled concept, so each direction is an empty
-    // result — calling it a missing source would deny a code get_code decodes.
-    for (const direction of ['rxcui_to_ndc', 'rxcui_to_ingredients', 'rxcui_to_brands'] as const) {
-      const r = svc.mapCode('161', direction);
+    // Acetaminophen carries no NDC or ingredients of its own. Aspirin has no
+    // brand linked through its fixture product. Both remain resolvable sources.
+    for (const [from, direction] of [
+      ['161', 'rxcui_to_ndc'],
+      ['161', 'rxcui_to_ingredients'],
+      ['1191', 'rxcui_to_brands'],
+    ] as const) {
+      const r = svc.mapCode(from, direction);
       expect(r.kind).toBe('ok');
       if (r.kind === 'ok') {
         expect(r.hits).toEqual([]);
@@ -1704,6 +1707,7 @@ describe('the ICD-10-CM display form of a code two systems hold', () => {
         system: 'ICD10CM',
         code: 'A01.00',
         status: 'valid_billable',
+        lastValidDate: null,
         alsoIn: ['HCPCS'],
       });
 
