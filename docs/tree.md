@@ -1,6 +1,6 @@
 # medical-codes-mcp-server - Directory Structure
 
-Generated on: 2026-12-10 10:40:13
+Generated on: 2026-12-26 14:40:25
 
 ```text
 medical-codes-mcp-server/
@@ -254,6 +254,7 @@ medical-codes-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

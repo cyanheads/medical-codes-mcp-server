@@ -3,6 +3,7 @@
   "compilerOptions": {
     "rootDir": "src",
     "noEmit": false,
+    "tsBuildInfoFile": ".tsbuildinfo.build",
     // Emit requires it off; src/ carries no `.ts`-specifier imports (the SQLite
     // driver is resolved through a runtime dynamic import, not a static one).
     "allowImportingTsExtensions": false,

@@ -33,6 +33,9 @@ describe('.mcpbignore', () => {
     '.sources/rxnav/products.jsonl',
     '.sources/rxclass/byrxcui.jsonl',
     'coverage/coverage-final.json',
+    '.tsbuildinfo',
+    '.tsbuildinfo.build',
+    '.tsbuildinfo.scripts',
     // Source, build scripts, docs, and repo metadata: the bundle runs dist/ alone.
     'src/index.ts',
     'scripts/build-index.ts',
@@ -74,6 +77,7 @@ describe('.mcpbignore', () => {
     'node_modules/some-pkg/src/index.js',
     'node_modules/some-pkg/scripts/postinstall.js',
     'node_modules/some-pkg/docs/index.js',
+    'node_modules/some-pkg/.tsbuildinfo',
   ])('still ships %s', async (path) => {
     expect((await bundleMatcher()).ignores(path)).toBe(false);
   });
