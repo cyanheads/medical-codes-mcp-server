@@ -15,7 +15,10 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { getCodeIndexService } from '@/services/code-index/code-index-service.js';
+import {
+  getCodeIndexService,
+  withVCodeGuidance,
+} from '@/services/code-index/code-index-service.js';
 import {
   ECHO_MAX_CHARS,
   echoValue,
@@ -138,7 +141,7 @@ export const browseHierarchyTool = tool('medcode_browse_hierarchy', {
     {
       reason: 'unknown_node',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The node does not exist in the system, including a node written as an ICD-9-CM code (`E880.9`, `00.1`), which no bundled system holds — for ICD-10-PCS, also when it uses a character outside the axis alphabet or begins no bundled code.',
+      when: 'The node does not exist in the system. A miss on a possible ICD-9-CM V code gives search guidance. This error also covers a node written as an ICD-9-CM code (`E880.9`, `00.1`), which no bundled system holds — for ICD-10-PCS, also when it uses a character outside the axis alphabet or begins no bundled code.',
       recovery: 'Omit node to list top-level entries, or verify the node code.',
     },
   ],
@@ -159,7 +162,10 @@ export const browseHierarchyTool = tool('medcode_browse_hierarchy', {
     if (result.kind === 'unknown_node') {
       throw ctx.fail(
         'unknown_node',
-        result.reason ?? `Node "${node}" does not exist in ${input.system}.`,
+        withVCodeGuidance(
+          result.reason ?? `Node "${node}" does not exist in ${input.system}.`,
+          input.node ?? '',
+        ),
       );
     }
 

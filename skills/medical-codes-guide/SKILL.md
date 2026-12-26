@@ -4,7 +4,7 @@ description: Judgment for the medcode_* tools (ICD-10-CM, ICD-10-PCS, HCPCS Leve
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -15,7 +15,7 @@ Not here, so say so instead of searching for a stand-in:
 
 - **CPT / HCPCS Level I** (five-digit numeric codes such as 99213). A `medcode_get_code` or `medcode_check_code` miss names them out of scope; a search simply finds nothing. Never offer a HCPCS Level II or ICD-10-PCS code as "the CPT equivalent".
 - **SNOMED CT, LOINC, ICD-9-CM, ICD-11, the WHO ICD-10 base, MS-DRG, and ATC drug classes.** A dotted all-digit value such as `250.00`, `724.2`, or `00.1`, or an external-cause code such as `E880.9`, has ICD-9-CM form. Both `medcode_get_code` and `medcode_check_code` identify these forms as outside the bundle, including with an explicit `system`. Description search and drug-name mapping read their inputs as text.
-- **ICD-9-CM V codes.** A `V` code such as `V01.0` is not recognized as ICD-9-CM: `medcode_get_code` decodes it as the ICD-10-CM code its characters spell (`V01.0`, "Pedestrian injured in collision with pedal cycle in nontraffic accident"), and `V20.20` as HCPCS `V2020`. Never report a `V`-code answer as the meaning of an ICD-9-CM code.
+- **ICD-9-CM V codes.** Confirm the coding system in the source record. A `notice` or miss reason flags a possible spelling overlap. It cannot establish which system the record used. For example, `V77.6` resolves to an ICD-10-CM injury header even if the record came from an older screening visit. If the record used ICD-9-CM, search the original description with `medcode_search_codes` and read each full title. A wording match can describe a narrower condition. Never present it as an equivalent code.
 - **Prior releases and successor links.** No tool maps an old code to its replacement, a diagnosis to a procedure or HCPCS code, or an NDC to a HCPCS drug code.
 - **Coding rules and payment.** They carry no Excludes1/Excludes2 or code-first notes, no sequencing rules, no coverage policy (NCD/LCD), and no pricing.
 - **Drug labels and safety data.** Take the NDC or drug name to the openfda server.
@@ -33,7 +33,7 @@ Not here, so say so instead of searching for a stand-in:
 
 ## Gates
 
-1. **Choose the system from where the code came from, not from its shape.** A diagnosis field is ICD-10-CM, an inpatient procedure field ICD-10-PCS, and a supply, drug, or service line HCPCS. An undotted letter plus four digits can be both an ICD-10-CM code and a HCPCS code: `A0100` and `J0120` come back ambiguous between ICD10CM and HCPCS, while the dotted `A01.00` resolves to ICD-10-CM. When the context tells you the system, pass it.
+1. **Choose the system from where the code came from, not from its shape.** Check the record’s date and vocabulary first. A US claim can use ICD-10-CM for diagnoses, ICD-10-PCS for inpatient procedures and HCPCS Level II for supplies, drugs or services. An undotted letter plus four digits can be both an ICD-10-CM code and a HCPCS code: `A0100` and `J0120` come back ambiguous between ICD10CM and HCPCS, while the dotted `A01.00` resolves to ICD-10-CM. When the context tells you the system, pass it.
 2. **A verdict holds for today and the bundled release only.** `medcode_check_code` takes no date of service. Before validating a claim, compare its date of service with the effective windows from `medcode_list_systems`. When it falls outside them, report that this server cannot validate it rather than passing on today's verdict.
 3. **`valid_billable` means reportable, not correct or payable.** It says the code is a complete leaf in this release. Never claim that a code pair, sequence, or claim passes coding edits or coverage on the strength of it.
 4. **A header is where the search starts.** For `valid_header` or `valid_not_billable`, the billable code sits below. Children come one level per call, and ICD-10-CM chains run through placeholder and 7th-character levels (`T36.0X` → `T36.0X1` → `T36.0X1A`), so keep walking until `billable` is true. A padding level that is not a code is skipped: `S82.66` lists `S82.66XA` directly. Never pad a code with X or a 7th character yourself; take the child the tool returns.

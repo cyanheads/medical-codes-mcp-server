@@ -100,6 +100,21 @@ export function isIcd9cmForm(rawCode: string): boolean {
   return ICD9CM_RE.test(rawCode.trim());
 }
 
+/**
+ * CMS ICD-9-CM v32, CMS32_DESC_LONG_DX.txt: V08 stands alone, other V diagnoses
+ * have one or two digits after the category, with the dot omitted in storage.
+ * Unlike the exclusive forms above, these spellings never rule out a lookup.
+ * Every HCPCS V code fits the broad shape, so on an HCPCS hit limit the warning
+ * to the intersection with the October 2026 HCPCS file. Recheck on index refresh.
+ * @see https://www.cms.gov/medicare/coding/icd9providerdiagnosticcodes/downloads/icd-9-cm-v32-master-descriptions.zip
+ */
+export function isPossibleIcd9cmVCode(raw: string, resolvedSystem?: SystemId | null): boolean {
+  const value = raw.trim();
+  return resolvedSystem === 'HCPCS'
+    ? /^V(?:25\.?[01][123]|26\.?(?:29|3[12]))$/i.test(value)
+    : /^V(?:08|(?:0[1-9]|[1-8][0-9]|9[01])\.?[0-9]{1,2})$/i.test(value);
+}
+
 /** ICD-10-CM display form: one dot, right after the third character, with more after it. */
 const ICD10CM_DISPLAY_RE = /^[^.]{3}\.[^.]+$/;
 

@@ -19,6 +19,7 @@ import {
   ICD10PCS_PARTIAL_RE,
   isIcd9cmForm,
   isIcd10cmDisplayForm,
+  isPossibleIcd9cmVCode,
   ndcCandidates,
 } from '@/services/code-index/detect.js';
 import { ensureIndex } from '../helpers/index-fixture.ts';
@@ -1967,6 +1968,44 @@ describe('a dot between two digits rules a value out as an RXCUI', () => {
 
 // https://github.com/cyanheads/medical-codes-mcp-server/issues/69
 describe('the ICD-9-CM sentence', () => {
+  it('treats a V spelling as a hint, leaving the bundled shapes in place', () => {
+    expect(svc.detectSystem(' v5811 ')).toEqual(['ICD10CM', 'HCPCS']);
+    expect(missReason('V58.11')).toMatch(
+      /^No ICD-10-CM code matches "V58\.11".*ICD-9-CM is not bundled/,
+    );
+    expect(missReason(' v08 ', 'RXNORM')).toMatch(
+      /^No RxNorm concept matches "v08".*ICD-9-CM is not bundled/,
+    );
+    for (const code of ['V08', 'V01.9', 'V099', 'V10.00', 'V89.99', 'V900', 'V91.99']) {
+      expect(isPossibleIcd9cmVCode(code), code).toBe(true);
+    }
+    for (const code of ['V00.1', 'V01', 'V08.', 'V0.8', 'V92.0', 'V99.99', 'V25.011', 'V25.0X']) {
+      expect(isPossibleIcd9cmVCode(code), code).toBe(false);
+    }
+  });
+
+  it('limits HCPCS warnings to the CMS v32 overlaps, in either spelling', () => {
+    for (const code of [
+      'V2501',
+      'V2502',
+      'V2503',
+      'V2511',
+      'V2512',
+      'V2513',
+      'V2629',
+      'V2631',
+      'V2632',
+    ]) {
+      expect(isPossibleIcd9cmVCode(code, 'HCPCS'), code).toBe(true);
+      expect(isPossibleIcd9cmVCode(` v${code.slice(1, 3)}.${code.slice(3)} `, 'HCPCS'), code).toBe(
+        true,
+      );
+    }
+    for (const code of ['V2020', 'V2500', 'V25.10', 'V26.28', 'V2630', 'V5210']) {
+      expect(isPossibleIcd9cmVCode(code, 'HCPCS'), code).toBe(false);
+    }
+  });
+
   it.each([
     '250.00',
     '250.0',

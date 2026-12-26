@@ -20,8 +20,15 @@ import {
   type MapPage,
   noMatch,
   unmappedNdcMessage,
+  V_CODE_NOTE,
+  withVCodeGuidance,
 } from '@/services/code-index/code-index-service.js';
-import { isBareInteger, isIcd9cmForm, ndcCandidates } from '@/services/code-index/detect.js';
+import {
+  isBareInteger,
+  isIcd9cmForm,
+  isPossibleIcd9cmVCode,
+  ndcCandidates,
+} from '@/services/code-index/detect.js';
 import {
   ECHO_MAX_CHARS,
   echoValue,
@@ -470,7 +477,7 @@ function classNotice(
 export const mapCodesTool = tool('medcode_map_codes', {
   title: 'Map Medical Codes',
   description:
-    "Crosswalk a US medical code or drug across systems and within a hierarchy. Hierarchy directions: `parents` and `children` walk a code's hierarchy one level per call — immediate parent/children only (depth-1); call iteratively for the full ancestor or descendant path. ICD-10-CM and HCPCS walk the prefix hierarchy, stepping past an ICD-10-CM level padded with the placeholder X that is not itself a code (the parent of `S82.66XA` is `S82.66`); an ICD-10-PCS three-character table row's children are the complete codes that begin with it, and a complete code's parent is its table row; RxNorm concepts have no code hierarchy. A resolvable source with no edge in the requested direction is a successful empty result with a notice, not an error. A source code string that also exists in another bundled system carries `alsoInSystems` naming it, since only the resolved system's hierarchy was walked. Drug directions (RxNorm): `name_to_rxcui` (drug name → RXCUI; one name matches ingredients, combinations, and products alike, each hit tagged with its `conceptType`), `ndc_to_rxcui` and `rxcui_to_ndc` (NDC ↔ RXCUI; NDCs accepted hyphenated in an FDA segment configuration — 4-4-2, 5-3-2, 5-4-1, or the 11-digit 5-4-2 — or as bare 10/11 digits; `ndc_to_rxcui` names the product it decoded to and its `conceptType`), `rxcui_to_ingredients` and `rxcui_to_brands` (RXCUI → ingredient/brand RXCUIs, each with the target's RxNorm name and its `conceptType` — read that before counting a combination product's ingredients). For an ingredient (IN, PIN, or MIN), rxcui_to_brands returns the unique brand names linked through bundled products. A combination product’s brand can appear under each of its linked ingredients. A product returns its direct brand links. Drug-class directions (RxClass): `rxcui_to_classes` (RXCUI → its classes: pharmacologic class, mechanism of action, physiologic effect, pharmacokinetics, therapeutic category, chemical structure, the diseases it may treat, prevent, diagnose, or induce or is contraindicated with, VA class, DEA controlled-substance schedule, CDC vaccine code; a drug product also carries its ingredients' classes, naming the ingredient in `via`, while DEA schedules are recorded only on drug products and VA classes almost only there, so map a product for those) and `class_to_rxcuis` (class ID → its direct member RXCUIs, each with its RxNorm name and `conceptType`). Each class hit carries `classType`, `source` (the RxClass source asserting it), and `relation` — a `ci_` relation is a contraindication, not an indication; narrow either direction with `classType`. Every result carries `source` provenance (which system or edge answered) so a chained call (e.g. into openfda with a resolved NDC) uses the right identifier. The `children`, `name_to_rxcui`, `rxcui_to_ndc`, `rxcui_to_classes`, and `class_to_rxcuis` directions can return large sets and paginate: a `nextCursor` in the response is passed back as `cursor` (with an optional `limit` page size) to walk the full set. A field the direction does not use is rejected with `field_not_applicable`: `limit` and `cursor` on the point directions, `classType` outside the class directions, and a `system` other than RXNORM on the drug and class directions.",
+    "Crosswalk a US medical code or drug across systems and within a hierarchy. Hierarchy directions: `parents` and `children` walk a code's hierarchy one level per call — immediate parent/children only (depth-1); call iteratively for the full ancestor or descendant path. ICD-10-CM and HCPCS walk the prefix hierarchy, stepping past an ICD-10-CM level padded with the placeholder X that is not itself a code (the parent of `S82.66XA` is `S82.66`); an ICD-10-PCS three-character table row's children are the complete codes that begin with it, and a complete code's parent is its table row; RxNorm concepts have no code hierarchy. An auto-detected hierarchy source that could be an ICD-9-CM V code (e.g. V77.6) carries a notice. A resolvable source with no edge in the requested direction is a successful empty result with a notice, not an error. A source code string that also exists in another bundled system carries `alsoInSystems` naming it, since only the resolved system's hierarchy was walked. Drug directions (RxNorm): `name_to_rxcui` (drug name → RXCUI; one name matches ingredients, combinations, and products alike, each hit tagged with its `conceptType`), `ndc_to_rxcui` and `rxcui_to_ndc` (NDC ↔ RXCUI; NDCs accepted hyphenated in an FDA segment configuration — 4-4-2, 5-3-2, 5-4-1, or the 11-digit 5-4-2 — or as bare 10/11 digits; `ndc_to_rxcui` names the product it decoded to and its `conceptType`), `rxcui_to_ingredients` and `rxcui_to_brands` (RXCUI → ingredient/brand RXCUIs, each with the target's RxNorm name and its `conceptType` — read that before counting a combination product's ingredients). For an ingredient (IN, PIN, or MIN), rxcui_to_brands returns the unique brand names linked through bundled products. A combination product’s brand can appear under each of its linked ingredients. A product returns its direct brand links. Drug-class directions (RxClass): `rxcui_to_classes` (RXCUI → its classes: pharmacologic class, mechanism of action, physiologic effect, pharmacokinetics, therapeutic category, chemical structure, the diseases it may treat, prevent, diagnose, or induce or is contraindicated with, VA class, DEA controlled-substance schedule, CDC vaccine code; a drug product also carries its ingredients' classes, naming the ingredient in `via`, while DEA schedules are recorded only on drug products and VA classes almost only there, so map a product for those) and `class_to_rxcuis` (class ID → its direct member RXCUIs, each with its RxNorm name and `conceptType`). Each class hit carries `classType`, `source` (the RxClass source asserting it), and `relation` — a `ci_` relation is a contraindication, not an indication; narrow either direction with `classType`. Every result carries `source` provenance (which system or edge answered) so a chained call (e.g. into openfda with a resolved NDC) uses the right identifier. The `children`, `name_to_rxcui`, `rxcui_to_ndc`, `rxcui_to_classes`, and `class_to_rxcuis` directions can return large sets and paginate: a `nextCursor` in the response is passed back as `cursor` (with an optional `limit` page size) to walk the full set. A field the direction does not use is rejected with `field_not_applicable`: `limit` and `cursor` on the point directions, `classType` outside the class directions, and a `system` other than RXNORM on the drug and class directions.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   sourceUrl: SOURCE_URL,
 
@@ -604,7 +611,7 @@ export const mapCodesTool = tool('medcode_map_codes', {
       .string()
       .optional()
       .describe(
-        'Guidance whenever a resolvable source returns no hits, naming which of the two causes applies: it has no edge in the requested direction (a top-level code has no parent; a leaf has no children; an ICD-10-PCS table row has no parent; RxNorm concepts have no code hierarchy; no brand name is linked in the bundled RxNorm product data; no bundled class, or none of the requested `classType`, covers the RXCUI; a class has no direct member), or the `cursor` starts past the last page of a direction that does have results.',
+        'A warning for a possible ICD-9-CM V code on auto-detected hierarchy walks. Also gives guidance whenever a resolvable source returns no hits, naming which of the two causes applies: it has no edge in the requested direction (a top-level code has no parent; a leaf has no children; an ICD-10-PCS table row has no parent; RxNorm concepts have no code hierarchy; no brand name is linked in the bundled RxNorm product data; no bundled class, or none of the requested `classType`, covers the RXCUI; a class has no direct member), or the `cursor` starts past the last page of a direction that does have results.',
       ),
   },
 
@@ -691,7 +698,10 @@ export const mapCodesTool = tool('medcode_map_codes', {
     if (result.kind === 'ambiguous') {
       throw ctx.fail(
         'ambiguous_system',
-        `${quoteValue(input.from.trim())} exists in multiple systems: ${result.systems.join(', ')}.`,
+        withVCodeGuidance(
+          `${quoteValue(input.from.trim())} exists in multiple systems: ${result.systems.join(', ')}.`,
+          input.from,
+        ),
         { candidateSystems: result.systems },
       );
     }
@@ -699,7 +709,9 @@ export const mapCodesTool = tool('medcode_map_codes', {
       const miss = sourceMiss(input.from.trim(), input.direction, input.system, svc);
       throw ctx.fail(
         'no_mapping',
-        miss.message,
+        HIERARCHY_DIRECTIONS.has(input.direction) || input.direction.startsWith('rxcui_to_')
+          ? withVCodeGuidance(miss.message, input.from)
+          : miss.message,
         miss.recovery ? { recovery: { hint: miss.recovery } } : undefined,
       );
     }
@@ -708,6 +720,10 @@ export const mapCodesTool = tool('medcode_map_codes', {
     // another — the hits below walk only the resolved one, so name the other on
     // every return path rather than letting a hierarchy read as the code's only one.
     const disclosure = result.alsoIn?.length ? { alsoInSystems: result.alsoIn } : {};
+    const warnVCode =
+      !input.system &&
+      HIERARCHY_DIRECTIONS.has(input.direction) &&
+      isPossibleIcd9cmVCode(input.from, result.resolvedSystem);
 
     // Disclose truncation + continuation for the paginated directions (even at zero
     // hits — a leaf's empty children page is still "complete"). The point directions
@@ -731,13 +747,12 @@ export const mapCodesTool = tool('medcode_map_codes', {
       const resolved = result.sourceClasses
         ? `resolved to ${nameClasses(result.sourceClasses)}`
         : `resolved in ${result.resolvedSystem}`;
-      ctx.enrich.notice(
-        pastEnd
-          ? `${quoteValue(from)} ${resolved}, but this page starts past the last ${input.direction} result. Re-call without a cursor to start from the first page.`
-          : CLASS_DIRECTION_SET.has(input.direction)
-            ? classNotice(from, input.direction, input.classType, result)
-            : noEdgeNotice(from, input.direction, result.resolvedSystem),
-      );
+      const notice = pastEnd
+        ? `${quoteValue(from)} ${resolved}, but this page starts past the last ${input.direction} result. Re-call without a cursor to start from the first page.`
+        : CLASS_DIRECTION_SET.has(input.direction)
+          ? classNotice(from, input.direction, input.classType, result)
+          : noEdgeNotice(from, input.direction, result.resolvedSystem);
+      ctx.enrich.notice(warnVCode ? `${notice} ${V_CODE_NOTE}` : notice);
       ctx.log.info('Mapped code (no edge)', {
         from: echoValue(input.from),
         direction: input.direction,
@@ -753,6 +768,7 @@ export const mapCodesTool = tool('medcode_map_codes', {
       };
     }
 
+    if (warnVCode) ctx.enrich.notice(V_CODE_NOTE);
     ctx.log.info('Mapped code', {
       from: echoValue(input.from),
       direction: input.direction,

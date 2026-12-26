@@ -2,9 +2,7 @@
  * @fileoverview Startup and shutdown contract of the code-index service: the
  * accessor guard before `setup()` runs, the fail-fast on a missing bundle, the
  * default bundled path when no override is set, and the `teardown()` close that
- * releases the SQLite file handle. (The Node/`better-sqlite3` driver arm is
- * not exercised here — the Vitest workers run under Bun, where loading that
- * native addon aborts the process.)
+ * releases the SQLite file handle. Each runtime loads its own SQLite driver.
  *
  * Each case needs its own module registry — the service caches the open handle and
  * the config caches the resolved env — so every test resets modules and imports
@@ -13,6 +11,7 @@
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { getCodeIndexService as initialService } from '@/services/code-index/code-index-service.js';
 
 const ORIGINAL_DB_PATH = process.env.MEDCODE_DB_PATH;
 
@@ -23,10 +22,8 @@ afterEach(() => {
 });
 
 describe('CodeIndexService lifecycle', () => {
-  it('refuses to hand out a service before setup() has opened the index', async () => {
-    vi.resetModules();
-    const { getCodeIndexService } = await import('@/services/code-index/code-index-service.js');
-    expect(() => getCodeIndexService()).toThrow(/not initialized/i);
+  it('refuses to hand out a service before setup() has opened the index', () => {
+    expect(() => initialService()).toThrow(/not initialized/i);
   });
 
   it('fails fast with the configured path when the bundle is missing', async () => {
@@ -120,6 +117,7 @@ describe('CodeIndexService shutdown', () => {
     );
 
     await initCodeIndexService();
+    expect(getCodeIndexService().systemsHolding('E11.9')).toEqual(['ICD10CM']);
     closeCodeIndexService();
     await initCodeIndexService();
 
@@ -128,6 +126,11 @@ describe('CodeIndexService shutdown', () => {
         .listSystems()
         .map((s) => s.system),
     ).toContain('ICD10CM');
+    // Repeated lookups cross system boundaries and must use the reopened handle.
+    const service = getCodeIndexService();
+    expect(service.systemsHolding('A0100')).toEqual(['ICD10CM', 'HCPCS']);
+    expect(service.systemsHolding('E11.9')).toEqual(['ICD10CM']);
+    expect(service.systemsHolding('V77.6XXA')).toEqual(['ICD10CM']);
     // A search reads the connection-private term tables, which each open creates anew.
     expect(
       getCodeIndexService()

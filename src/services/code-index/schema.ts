@@ -11,7 +11,8 @@ import type { SystemId } from './types.js';
 /**
  * Full DDL for the bundled database. Run once by the build/fixture scripts.
  * The writer inserts each code's descriptions into `codes_fts` alongside its
- * `codes` row. Short prefix searches use dedicated FTS5 indexes.
+ * `codes` row. Indexing only the broadest prefixes saves the postings for
+ * two- and three-character terms while keeping one-letter searches fast.
  */
 export const SCHEMA_SQL = `
 CREATE TABLE codes (
@@ -37,7 +38,7 @@ CREATE VIRTUAL TABLE codes_fts USING fts5 (
   short_desc,
   long_desc,
   tokenize = 'unicode61',
-  prefix = '1 2 3'
+  prefix = '1'
 );
 
 CREATE TABLE pcs_axes (

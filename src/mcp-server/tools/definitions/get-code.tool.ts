@@ -20,8 +20,13 @@ import {
   noMatch,
   PCS_SECTION_GUIDANCE,
   unmappedNdcMessage,
+  V_CODE_NOTE,
 } from '@/services/code-index/code-index-service.js';
-import { isBareInteger, isIcd9cmForm } from '@/services/code-index/detect.js';
+import {
+  isBareInteger,
+  isIcd9cmForm,
+  isPossibleIcd9cmVCode,
+} from '@/services/code-index/detect.js';
 import {
   ECHO_MAX_CHARS,
   echoValue,
@@ -134,7 +139,7 @@ const NotFoundCodeSchema = z
     reason: z
       .string()
       .describe(
-        `Why it could not be resolved (absent from every bundled system — for a bare integer, with a note that CPT / HCPCS Level I codes are out of scope, and for a value in ICD-9-CM form such as "250.00", "00.1", or "E880.9", with a note that ICD-9-CM is not bundled — absent from the explicit \`system\` while another bundled system holds it, which is named, an ICD-10-PCS section value looked up as a code under system ICD10PCS, which is named as that section, a well-formed NDC nothing maps to, hyphenated or as bare 10/11 digits, an NDC looked up under an explicit \`system\` that skips the NDC decode, ambiguous across systems, or longer than any bundled code — over ${ECHO_MAX_CHARS} characters once trimmed — and so not looked up, a reason naming neither the value nor its length).`,
+        `Why it could not be resolved (absent from every bundled system — for a bare integer, with a note that CPT / HCPCS Level I codes are out of scope, and for a value in ICD-9-CM form such as "250.00", "00.1", or "E880.9", or a possible ICD-9-CM V code, with a note that ICD-9-CM is not bundled — absent from the explicit \`system\` while another bundled system holds it, which is named, an ICD-10-PCS section value looked up as a code under system ICD10PCS, which is named as that section, a well-formed NDC nothing maps to, hyphenated or as bare 10/11 digits, an NDC looked up under an explicit \`system\` that skips the NDC decode, ambiguous across systems, or longer than any bundled code — over ${ECHO_MAX_CHARS} characters once trimmed — and so not looked up, a reason naming neither the value nor its length).`,
       ),
     candidateSystems: z
       .array(z.string())
@@ -194,7 +199,7 @@ function renderNotFound(n: NotFoundCode): string {
 
 export const getCodeTool = tool('medcode_get_code', {
   title: 'Get Medical Code',
-  description: `Decode one or more US medical codes to their official descriptions across ICD-10-CM (diagnoses), ICD-10-PCS (inpatient procedures), HCPCS Level II (supplies/drugs/services), and RxNorm (drugs, by RXCUI). Also decodes a National Drug Code (NDC) directly to its RxNorm product offline, tagged \`source: "NDC"\` — hyphenated in an FDA segment configuration (4-4-2, 5-3-2, 5-4-1, or the 11-digit 5-4-2) or as bare 10/11 digits; any other segment widths are malformed and stay unresolved. Auto-detects the system from each code's shape, and a code written in ICD-10-CM dotted form (\`A01.00\`) resolves to ICD-10-CM; pass an explicit \`system\` only when a value is genuinely ambiguous. Accepts 1–50 codes and returns partial success: resolved codes in \`found\`, unresolved in \`notFound\` with a per-code reason, so one bad code never fails the batch. Every input is processed in request order. Only a batch where nothing resolves fails: with ambiguous_system and \`candidateSystems\` when every code exists in more than one bundled system, otherwise with no_codes_found. Set \`includeHierarchy\` to attach each code's parent and immediate children (with a \`childrenTruncated\` flag when a code has more children than the cap returns — walk the full set via medcode_map_codes, or medcode_browse_hierarchy outside ICD-10-PCS); an ICD-10-PCS table row's children are the complete codes that begin with it. The resolved \`system\` is echoed on every result for chaining into a billability check or a medcode_map_codes parents/children walk; a bare integer that resolves nowhere is named as a possible CPT / HCPCS Level I code, which is out of scope, except a bare 10/11-digit one, which is named as an NDC no bundled drug maps to; a value in ICD-9-CM form — a dotted all-digit code (\`250.00\`, \`00.1\`) or an external-cause code (\`E880.9\`) — resolves in no bundled system and is named as ICD-9-CM, which is not bundled; an ICD-10-PCS section value from medcode_browse_hierarchy (\`0\`) looked up under system ICD10PCS is named as a section, not a code; a code string that also exists in another bundled system carries \`alsoInSystems\` naming it, so a single answer to a colliding code is never mistaken for the only one.`,
+  description: `Decode one or more US medical codes to their official descriptions across ICD-10-CM (diagnoses), ICD-10-PCS (inpatient procedures), HCPCS Level II (supplies/drugs/services), and RxNorm (drugs, by RXCUI). Also decodes a National Drug Code (NDC) directly to its RxNorm product offline, tagged \`source: "NDC"\` — hyphenated in an FDA segment configuration (4-4-2, 5-3-2, 5-4-1, or the 11-digit 5-4-2) or as bare 10/11 digits; any other segment widths are malformed and stay unresolved. Auto-detects the system from each code's shape, and a code written in ICD-10-CM dotted form (\`A01.00\`) resolves to ICD-10-CM; pass an explicit \`system\` when known. A notice identifies auto-detected values that could be ICD-9-CM V codes (e.g. V77.6). Accepts 1–50 codes and returns partial success: resolved codes in \`found\`, unresolved in \`notFound\` with a per-code reason, so one bad code never fails the batch. Every input is processed in request order. Only a batch where nothing resolves fails: with ambiguous_system and \`candidateSystems\` when every code exists in more than one bundled system, otherwise with no_codes_found. Set \`includeHierarchy\` to attach each code's parent and immediate children (with a \`childrenTruncated\` flag when a code has more children than the cap returns — walk the full set via medcode_map_codes, or medcode_browse_hierarchy outside ICD-10-PCS); an ICD-10-PCS table row's children are the complete codes that begin with it. The resolved \`system\` is echoed on every result for chaining into a billability check or a medcode_map_codes parents/children walk; a bare integer that resolves nowhere is named as a possible CPT / HCPCS Level I code, which is out of scope, except a bare 10/11-digit one, which is named as an NDC no bundled drug maps to; a value in ICD-9-CM form — a dotted all-digit code (\`250.00\`, \`00.1\`) or an external-cause code (\`E880.9\`) — resolves in no bundled system and is named as ICD-9-CM, which is not bundled; an ICD-10-PCS section value from medcode_browse_hierarchy (\`0\`) looked up under system ICD10PCS is named as a section, not a code; a code string that also exists in another bundled system carries \`alsoInSystems\` naming it, so a single answer to a colliding code is never mistaken for the only one.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   sourceUrl: SOURCE_URL,
 
@@ -231,11 +236,18 @@ export const getCodeTool = tool('medcode_get_code', {
       .describe('Codes that did not resolve, with per-code reasons.'),
   }),
 
+  enrichment: {
+    notice: z
+      .string()
+      .optional()
+      .describe('Auto-detected inputs whose spelling could also indicate an ICD-9-CM V code.'),
+  },
+
   errors: [
     {
       reason: 'no_codes_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'None of the requested codes resolved — in any bundled system, or in the explicit `system` when one is given. The message names each code another bundled system holds and each code present in more than one system, with those systems, and each ICD-10-PCS section value, bare integer, value in ICD-9-CM form, NDC, and value too long to be any code among the misses.',
+      when: 'None of the requested codes resolved — in any bundled system, or in the explicit `system` when one is given. The message names each code another bundled system holds and each code present in more than one system, with those systems, and each ICD-10-PCS section value, bare integer, value in ICD-9-CM form, possible ICD-9-CM V code, NDC, and value too long to be any code among the misses.',
       recovery:
         'Verify code formatting, or call medcode_search_codes with a description to find the right code.',
     },
@@ -266,6 +278,10 @@ export const getCodeTool = tool('medcode_get_code', {
     const pcsSections: string[] = [];
     // Values in ICD-9-CM form that resolved nowhere — ICD-9-CM is not bundled.
     const icd9: string[] = [];
+    const vHits: string[] = [];
+    const vMisses: string[] = [];
+    const vCodeNotice = (codes: string[]) =>
+      `Possible ICD-9-CM V codes: ${codes.map(quoteValue).join(', ')}. ${V_CODE_NOTE}`;
     // Codes present in more than one bundled system, with those systems.
     const ambiguous: { code: string; systems: SystemId[] }[] = [];
     // Values too long to be any code once trimmed, never looked up.
@@ -298,6 +314,12 @@ export const getCodeTool = tool('medcode_get_code', {
       }
 
       const result = svc.getByCode(raw, input.system);
+      const possibleV = isPossibleIcd9cmVCode(
+        raw,
+        result.kind === 'found' ? result.row.system : undefined,
+      );
+      const vNote = possibleV ? ` ${V_CODE_NOTE}` : '';
+      if (possibleV && result.kind !== 'found') vMisses.push(raw.trim());
       if (result.kind === 'not_found') {
         // An ICD-10-PCS section value, as medcode_browse_hierarchy lists it, passed
         // back as a code under ICD10PCS is named as the section it is.
@@ -313,7 +335,7 @@ export const getCodeTool = tool('medcode_get_code', {
           );
           notFound.push({
             code: echoValue(raw),
-            reason: `${noMatch(input.system, raw.trim())} — ${heldElsewhere(holders)} to decode it there.${sectionNote}`,
+            reason: `${noMatch(input.system, raw.trim())} — ${heldElsewhere(holders)} to decode it there.${sectionNote}${vNote}`,
           });
           return;
         }
@@ -357,7 +379,7 @@ export const getCodeTool = tool('medcode_get_code', {
         }
         // No bundled system holds it, so a bare integer is a likely CPT code.
         if (!isBareInteger(raw)) {
-          notFound.push({ code: echoValue(raw), reason });
+          notFound.push({ code: echoValue(raw), reason: `${reason}${vNote}` });
           return;
         }
         outOfScope.push(raw.trim());
@@ -366,10 +388,11 @@ export const getCodeTool = tool('medcode_get_code', {
         ambiguous.push({ code: raw.trim(), systems: result.systems });
         notFound.push({
           code: echoValue(raw),
-          reason: `${quoteValue(raw)} matches multiple systems — re-call with an explicit system to disambiguate.`,
+          reason: `${quoteValue(raw)} matches multiple systems — re-call with an explicit system to disambiguate.${vNote}`,
           candidateSystems: result.systems,
         });
       } else {
+        if (possibleV && !input.system) vHits.push(raw.trim());
         found.push({
           ...decode(result.row),
           ...(result.alsoIn.length > 0 ? { alsoInSystems: result.alsoIn } : {}),
@@ -386,6 +409,7 @@ export const getCodeTool = tool('medcode_get_code', {
     });
 
     if (found.length === 0) {
+      const vNote = vMisses.length ? ` ${vCodeNotice(vMisses)}` : '';
       const ambiguousList = ambiguous
         .map(({ code, systems }) => `${quoteValue(code)} (${systems.join(', ')})`)
         .join(', ');
@@ -395,7 +419,7 @@ export const getCodeTool = tool('medcode_get_code', {
       if (ambiguous.length === input.codes.length) {
         throw ctx.fail(
           'ambiguous_system',
-          `Every requested code exists in more than one bundled system: ${ambiguousList}.`,
+          `Every requested code exists in more than one bundled system: ${ambiguousList}.${vNote}`,
           {
             candidateSystems: SYSTEM_IDS.filter((sys) =>
               ambiguous.some(({ systems }) => systems.includes(sys)),
@@ -412,6 +436,7 @@ export const getCodeTool = tool('medcode_get_code', {
         ? `${SYSTEM_LABELS[input.system]}, the system this call named`
         : 'any bundled system';
       const notes = [
+        vNote,
         heldCodes.length > 0
           ? ` Codes another bundled system holds: ${heldCodes.join(', ')}. Re-call with that system to decode each one.`
           : '',
@@ -443,6 +468,7 @@ export const getCodeTool = tool('medcode_get_code', {
       );
     }
 
+    if (vHits.length) ctx.enrich.notice(vCodeNotice(vHits));
     return { found, notFound };
   },
 

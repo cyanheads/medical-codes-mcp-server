@@ -1520,38 +1520,41 @@ describe('ICD-10-PCS table rows against the shipped index', () => {
     expect(getEnrichment(ctx)?.notice).toMatch(/starts past the last children result/);
   });
 
-  it('gives every complete code its table row as parent, and every table row its codes', async () => {
-    const svc = await ensureBundledIndex();
+  describe('the complete ICD-10-PCS hierarchy', async () => {
     const all = await codesOf('ICD10PCS');
     const tables = all.filter((code) => code.length === 3);
     const complete = all.filter((code) => code.length === 7);
-    expect(tables).toHaveLength(918);
-    expect(complete).toHaveLength(79256);
+    const byTable = Map.groupBy(complete, (code) => code.slice(0, 3));
 
-    const byTable = new Map<string, string[]>();
-    for (const code of complete) {
-      const table = code.slice(0, 3);
-      byTable.set(table, [...(byTable.get(table) ?? []), code]);
-    }
-    for (const table of tables) {
-      const walked: string[] = [];
-      for (let offset = 0; ; offset += 200) {
-        const page = svc.mapCode(table, 'children', 'ICD10PCS', { offset, limit: 200 });
-        if (page.kind !== 'ok') throw new Error(`${table} did not resolve`);
-        walked.push(...page.hits.map((hit) => hit.value));
-        if (!page.hasMore) break;
-      }
-      // No table row is a leaf: each holds the codes that begin with it, and only those.
-      expect(walked.length).toBeGreaterThan(0);
-      expect(walked).toEqual(byTable.get(table));
-      expect(svc.mapCode(table, 'parents', 'ICD10PCS')).toMatchObject({ kind: 'ok', hits: [] });
-    }
-    for (const code of complete) {
-      const up = svc.mapCode(code, 'parents', 'ICD10PCS');
-      expect(up.kind === 'ok' && up.hits.map((hit) => hit.value)).toEqual([code.slice(0, 3)]);
-      // A complete code is a leaf: the table-row range read never reaches past length 3.
-      const down = svc.mapCode(code, 'children', 'ICD10PCS');
-      expect(down.kind === 'ok' && down.hits, code).toEqual([]);
+    it('covers every table and complete code', () => {
+      expect(tables).toHaveLength(918);
+      expect(complete).toHaveLength(79256);
+      expect([...byTable.keys()]).toEqual(tables);
+    });
+
+    // Group by section and body system so failures identify the affected family.
+    for (const [prefix, group] of Map.groupBy(tables, (code) => code.slice(0, 2))) {
+      it(`walks all tables and leaves under ${prefix} in both directions`, async () => {
+        const svc = await ensureBundledIndex();
+        for (const table of group) {
+          const walked: string[] = [];
+          for (let offset = 0; ; offset += 200) {
+            const page = svc.mapCode(table, 'children', 'ICD10PCS', { offset, limit: 200 });
+            if (page.kind !== 'ok') throw new Error(`${table} did not resolve`);
+            walked.push(...page.hits.map((hit) => hit.value));
+            if (!page.hasMore) break;
+          }
+          expect(walked.length).toBeGreaterThan(0);
+          expect(walked).toEqual(byTable.get(table));
+          expect(svc.mapCode(table, 'parents', 'ICD10PCS')).toMatchObject({ kind: 'ok', hits: [] });
+          for (const code of walked) {
+            const up = svc.mapCode(code, 'parents', 'ICD10PCS');
+            expect(up.kind === 'ok' && up.hits.map((hit) => hit.value), code).toEqual([table]);
+            const down = svc.mapCode(code, 'children', 'ICD10PCS');
+            expect(down.kind === 'ok' && down.hits, code).toEqual([]);
+          }
+        }
+      });
     }
   });
 
@@ -1619,74 +1622,63 @@ describe('ICD-10-CM placeholder-X levels against the shipped index', () => {
     expect(up.hits.map((hit) => hit.value)).toEqual(['S82.66']);
   });
 
-  describe('every ICD-10-CM code', () => {
-    /** Each code with the nearest ancestor the release holds as a code, or null at a category. */
-    let nearest: { ancestor: string | null; code: string }[] = [];
-    let expectedChildren = new Map<string, string[]>();
+  describe('every ICD-10-CM code', async () => {
+    const rows = await bundledRows<{ code: string; parent: string | null }>(
+      "SELECT code, parent FROM codes WHERE system = 'ICD10CM' ORDER BY code",
+    );
+    const held = new Set(rows.map((row) => row.code));
+    // Derive the nearest bundled ancestor independently from the raw codes.
+    const ancestorOf = (code: string): string | null => {
+      for (let length = code.length - 1; length >= 3; length--) {
+        if (held.has(code.slice(0, length))) return code.slice(0, length);
+      }
+      return null;
+    };
+    const families = Map.groupBy(rows, ({ code }) => code.slice(0, 2));
 
-    beforeAll(async () => {
-      const rows = await bundledRows<{ code: string; parent: string | null }>(
-        "SELECT code, parent FROM codes WHERE system = 'ICD10CM' ORDER BY code",
-      );
-      const held = new Set(rows.map((row) => row.code));
-      // Found by stripping one character at a time, from the raw rows rather than
-      // the service — the independent account the tools are checked against.
-      const ancestorOf = (code: string): string | null => {
-        for (let length = code.length - 1; length >= 3; length--) {
-          if (held.has(code.slice(0, length))) return code.slice(0, length);
+    it('counts parents missing at placeholder-X levels', () => {
+      expect(rows.filter(({ parent }) => parent && !held.has(parent))).toHaveLength(11153);
+    });
+
+    // Ancestors are at least three characters long, so no edge crosses a family.
+    for (const [prefix, group] of families) {
+      const children = Map.groupBy(group, ({ code }) => ancestorOf(code));
+      it(`decodes the nearest bundled parent of every ${prefix} code`, async () => {
+        const svc = await ensureBundledIndex();
+        for (const [ancestor, descendants] of children) {
+          if (ancestor) expect(svc.getByCode(ancestor, 'ICD10CM').kind).toBe('found');
+          for (const { code, parent } of descendants) {
+            if (parent && held.has(parent)) expect(ancestor).toBe(parent);
+            const up = svc.mapCode(code, 'parents', 'ICD10CM');
+            if (up.kind !== 'ok') throw new Error(`${code} did not resolve`);
+            expect(
+              up.hits.map((hit) => hit.value),
+              code,
+            ).toEqual(ancestor ? [displayCode('ICD10CM', ancestor)] : []);
+          }
         }
-        return null;
-      };
-      let padded = 0;
-      nearest = rows.map(({ code, parent }) => {
-        const ancestor = ancestorOf(code);
-        // A stored parent that is itself a code stays the parent the tools report.
-        if (parent && held.has(parent)) expect(ancestor).toBe(parent);
-        if (parent && !held.has(parent)) padded++;
-        return { code, ancestor };
       });
-      expect(padded).toBe(11153);
-      expectedChildren = new Map();
-      for (const { code, ancestor } of nearest) {
-        if (ancestor)
-          expectedChildren.set(ancestor, [...(expectedChildren.get(ancestor) ?? []), code]);
-      }
-    });
 
-    it('has a parent get_code decodes: its nearest bundled ancestor', async () => {
-      const svc = await ensureBundledIndex();
-      for (const { code, ancestor } of nearest) {
-        const up = svc.mapCode(code, 'parents', 'ICD10CM');
-        if (up.kind !== 'ok') throw new Error(`${code} did not resolve`);
-        expect(up.hits.map((hit) => hit.value)).toEqual(
-          ancestor ? [displayCode('ICD10CM', ancestor)] : [],
-        );
-      }
-      for (const ancestor of expectedChildren.keys()) {
-        expect(svc.getByCode(ancestor, 'ICD10CM').kind).toBe('found');
-      }
-    });
-
-    it('is listed among the children of its parent, which lists nothing else', async () => {
-      const svc = await ensureBundledIndex();
-      for (const [ancestor, children] of expectedChildren) {
-        const walked: string[] = [];
-        for (let offset = 0; ; offset += 200) {
-          const page = svc.mapCode(ancestor, 'children', 'ICD10CM', { offset, limit: 200 });
-          if (page.kind !== 'ok') throw new Error(`${ancestor} did not resolve`);
-          walked.push(...page.hits.map((hit) => hit.value));
-          if (!page.hasMore) break;
+      it(`lists all and only the immediate children of every ${prefix} code`, async () => {
+        const svc = await ensureBundledIndex();
+        for (const { code } of group) {
+          const expected = children.get(code);
+          if (!expected) {
+            const down = svc.mapCode(code, 'children', 'ICD10CM');
+            expect(down.kind === 'ok' && down.hits, code).toEqual([]);
+            continue;
+          }
+          const walked: string[] = [];
+          for (let offset = 0; ; offset += 200) {
+            const page = svc.mapCode(code, 'children', 'ICD10CM', { offset, limit: 200 });
+            if (page.kind !== 'ok') throw new Error(`${code} did not resolve`);
+            walked.push(...page.hits.map((hit) => hit.value));
+            if (!page.hasMore) break;
+          }
+          expect(walked, code).toEqual(expected.map((row) => displayCode('ICD10CM', row.code)));
         }
-        expect(walked).toEqual(children.map((code) => displayCode('ICD10CM', code)));
-      }
-      // Every other code is a leaf: none gains children (a padding probe past the
-      // last character would hand S82.66XA some).
-      for (const { code } of nearest) {
-        if (expectedChildren.has(code)) continue;
-        const down = svc.mapCode(code, 'children', 'ICD10CM');
-        expect(down.kind === 'ok' && down.hits, code).toEqual([]);
-      }
-    });
+      });
+    }
   });
 });
 
@@ -1844,8 +1836,6 @@ describe('a dotted numeric value against the shipped corpus', () => {
     ['0002322730', 'ndc'],
     ['E11.9', 'ICD10CM'],
     ['E119', 'ICD10CM'],
-    ['V70.0', 'ICD10CM'],
-    ['V58.61', 'unknown'],
     ['0123T', 'unknown'],
     ['zzzz9', 'unknown'],
   ])('keeps check_code on %j as it was, with no ICD-9-CM sentence', async (code, outcome) => {
@@ -1874,6 +1864,172 @@ function outcomeOf(r: ReturnType<Awaited<ReturnType<typeof ensureBundledIndex>>[
     return `${r.row.system}:${r.row.code}${r.alsoIn.length > 0 ? `+${r.alsoIn.join('/')}` : ''}`;
   return r.kind === 'ambiguous' ? `ambiguous:${r.systems.join('/')}` : 'not_found';
 }
+
+// https://github.com/cyanheads/medical-codes-mcp-server/issues/86
+describe('possible ICD-9-CM V codes', () => {
+  it('keeps the display preference, other holders and explicit choices', async () => {
+    const svc = await ensureBundledIndex();
+    expect(outcomeOf(svc.getByCode(' v2501 '))).toBe('ambiguous:ICD10CM/HCPCS');
+    expect(outcomeOf(svc.getByCode(' v25.01 '))).toBe('ICD10CM:V2501+HCPCS');
+    expect(outcomeOf(svc.getByCode('V25.01', 'HCPCS'))).toBe('HCPCS:V2501+ICD10CM');
+    expect(outcomeOf(svc.getByCode('V25.02'))).toBe('HCPCS:V2502');
+    expect(outcomeOf(svc.getByCode('V77.6'))).toBe('ICD10CM:V776');
+    expect(outcomeOf(svc.getByCode('V08'))).toBe('not_found');
+  });
+
+  const guidance = 'ICD-9-CM is not bundled';
+  function expectGuidance(reply: Awaited<ReturnType<typeof runToolContract>>) {
+    expect(JSON.stringify(reply.structuredContent)).toContain(guidance);
+    expect(allText(reply)).toContain(guidance);
+    expect(readCommonMark(allText(reply))).toContain('medcode_search_codes');
+  }
+
+  it('identifies only affected hits, retaining hierarchy, other systems and per-code misses', async () => {
+    const reply = await runToolContract(getCodeTool, {
+      codes: ['V77.6', ' v616 ', 'V70.0', 'V25.01', 'V2502', 'V2020', 'V58.11', 'V2501', 'E880.9'],
+      includeHierarchy: true,
+    } as never);
+    expect(reply.structuredContent).toMatchObject({
+      found: [
+        { code: 'V77.6', header: true, parent: 'V77' },
+        { code: 'V61.6', header: true },
+        { code: 'V70.0', system: 'ICD10CM' },
+        { code: 'V25.01', alsoInSystems: ['HCPCS'] },
+        { code: 'V2502', system: 'HCPCS' },
+        { code: 'V2020', system: 'HCPCS' },
+      ],
+      notFound: [
+        { code: 'V58.11', reason: expect.stringContaining(guidance) },
+        {
+          code: 'V2501',
+          reason: expect.stringContaining(guidance),
+          candidateSystems: ['ICD10CM', 'HCPCS'],
+        },
+        { code: 'E880.9', reason: expect.stringContaining(ICD9_SENTENCE) },
+      ],
+    });
+    const { notice } = reply.structuredContent as { notice: string };
+    expect(notice).toContain('"V77.6", "v616", "V70.0", "V25.01", "V2502"');
+    expect(notice).not.toMatch(/V2020|V58\.11|V2501|E880/);
+    expect(readCommonMark(allText(reply))).toContain(notice);
+    expectGuidance(reply);
+  });
+
+  it('warns for overlapping display and compact forms without changing a verdict', async () => {
+    for (const [code, status] of [
+      ['V01.0', 'valid_header'],
+      [' v776 ', 'valid_header'],
+      ['V70.0', 'valid_header'],
+      ['V91.00', 'valid_header'],
+      ['V9100', 'valid_header'],
+      ['V25.02', 'valid_billable'],
+      ['V2502', 'valid_billable'],
+    ] as const) {
+      const reply = await runToolContract(checkCodeTool, { code } as never);
+      expect(reply.structuredContent).toMatchObject({
+        status,
+        notice: expect.stringContaining(guidance),
+      });
+      expectGuidance(reply);
+    }
+  });
+
+  it('keeps the existing hierarchy notices alongside the V-code warning', async () => {
+    for (const [args, expected] of [
+      [
+        { direction: 'parents', from: 'V25.01' },
+        { alsoInSystems: ['HCPCS'], hits: [{ value: 'V25.0' }] },
+      ],
+      [
+        { direction: 'children', from: 'V77.6', limit: 1 },
+        { truncated: true, shown: 1, cap: 1 },
+      ],
+      [
+        { direction: 'children', from: 'V2502' },
+        { hits: [], notice: expect.stringContaining('leaf code') },
+      ],
+      [
+        {
+          direction: 'children',
+          from: 'V77.6',
+          cursor: encodeNextCursor({ offset: 99, limit: 1 }),
+        },
+        { hits: [], notice: expect.stringContaining('past the last') },
+      ],
+    ] as const) {
+      const reply = await runToolContract(mapCodesTool, args as never);
+      expect(reply.structuredContent).toMatchObject(expected);
+      expectGuidance(reply);
+      expect(readCommonMark(allText(reply))).toContain(
+        (reply.structuredContent as { notice: string }).notice,
+      );
+    }
+  });
+
+  it('preserves miss and ambiguity reasons and names each affected value', async () => {
+    for (const [tool, args, reason] of [
+      [getCodeTool, { codes: ['V2501'] }, 'ambiguous_system'],
+      [getCodeTool, { codes: ['V58.11', 'V08', 'V2501', 'E880.9', '99213'] }, 'no_codes_found'],
+      [getCodeTool, { codes: ['V77.6'], system: 'HCPCS' }, 'no_codes_found'],
+      [checkCodeTool, { code: 'V2501' }, 'ambiguous_system'],
+      [checkCodeTool, { code: 'V58.61' }, 'unknown_code'],
+      [checkCodeTool, { code: ' v08 ', system: 'HCPCS' }, 'unknown_code'],
+      [checkCodeTool, { code: 'V77.6', system: 'RXNORM' }, 'unknown_code'],
+      [mapCodesTool, { from: 'V2501', direction: 'parents' }, 'ambiguous_system'],
+      [mapCodesTool, { from: 'V5811', direction: 'children' }, 'no_mapping'],
+      [mapCodesTool, { from: 'V77.6', direction: 'parents', system: 'HCPCS' }, 'no_mapping'],
+      [mapCodesTool, { from: 'V58.11', direction: 'rxcui_to_ndc' }, 'no_mapping'],
+      [mapCodesTool, { from: 'V77.6', direction: 'rxcui_to_classes' }, 'no_mapping'],
+      [browseHierarchyTool, { node: 'V08', system: 'ICD10CM' }, 'unknown_node'],
+      [browseHierarchyTool, { node: 'V58.11', system: 'ICD10PCS' }, 'unknown_node'],
+      [browseHierarchyTool, { node: 'V77.6', system: 'HCPCS' }, 'unknown_node'],
+    ] as const) {
+      const reply = await runToolContract(tool as typeof checkCodeTool, args as never);
+      expect(reply.structuredContent, JSON.stringify(args)).toMatchObject({
+        error: { data: { reason }, message: expect.stringContaining(guidance) },
+      });
+      expectGuidance(reply);
+      if ('code' in args && args.code === 'V58.61') expect(allText(reply)).not.toContain('CPT');
+      if ('codes' in args && args.codes.length > 1) {
+        for (const part of [...args.codes, ICD9_SENTENCE, 'CPT', 'ICD10CM, HCPCS']) {
+          expect(readCommonMark(allText(reply))).toContain(part);
+        }
+      }
+    }
+  });
+
+  it('leaves explicit hits, other spellings and non-code queries alone', async () => {
+    for (const code of [
+      'V00.0',
+      'V92.0',
+      'V99.99',
+      'V77.6XXA',
+      'V77.601',
+      'V77',
+      'V7.76',
+      'V77..6',
+      'V2020',
+      'V20.20',
+    ]) {
+      const reply = await runToolContract(checkCodeTool, { code } as never);
+      expect(JSON.stringify(reply.structuredContent)).not.toContain('ICD-9-CM');
+      expect(allText(reply)).not.toContain('ICD-9-CM');
+    }
+    for (const [tool, args] of [
+      [checkCodeTool, { code: 'V77.6', system: 'ICD10CM' }],
+      [getCodeTool, { codes: ['V2502'], system: 'HCPCS' }],
+      [browseHierarchyTool, { node: 'V77.6', system: 'ICD10CM' }],
+      [mapCodesTool, { from: 'V77.6', direction: 'children', system: 'ICD10CM' }],
+      ...['name_to_rxcui', 'class_to_rxcuis', 'ndc_to_rxcui'].map(
+        (direction) => [mapCodesTool, { from: 'V77.6', direction }] as const,
+      ),
+    ] as const) {
+      const reply = await runToolContract(tool as typeof checkCodeTool, args as never);
+      expect(JSON.stringify(reply.structuredContent)).not.toContain('ICD-9-CM');
+      expect(allText(reply)).not.toContain('ICD-9-CM');
+    }
+  });
+});
 
 /** The lead of a miss under a named system. */
 const SYSTEM_LEAD: Record<SystemId, (code: string) => string> = {

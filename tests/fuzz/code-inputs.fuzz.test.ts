@@ -540,6 +540,8 @@ describe('caller-value echo bound', () => {
     '9999988887',
     '250.00',
     'E880.9',
+    'V58.11',
+    'v08',
     '00.1',
     'Z.Z.9',
     '9.9.9',
@@ -659,30 +661,33 @@ describe('caller-value echo bound', () => {
     return echoed;
   }
 
-  it('carries no run of a caller value past 64 characters, and a value of 64 or fewer as the rule echoes it', async () => {
-    const violations: string[] = [];
-    for (const { name, tool, args, spell, value } of PROBES) {
-      const trimmed = value.trim();
-      const result = await callWithRawArgs(tool, args);
-      const { text, json } = echoSurfaces(
-        (result.structuredContent ?? {}) as Record<string, unknown>,
-        (result.content as { text?: string }[]).map((block) => block.text ?? '').join(''),
-      );
-      const surfaces = [text, json];
-      const label = `${name}, ${[...value].length} characters (${[...trimmed].slice(0, 8).join('')}…)`;
-      if ([...trimmed].length > 64) {
-        const spelled = spell?.(value) ?? value;
-        if (surfaces.some((s) => carriesPast64(s, value) || carriesPast64(s, spelled))) {
-          violations.push(`${label}: carries more than 64 characters of the value`);
-        }
-      } else if (spell) {
-        // As sent at 64 characters or fewer, else trimmed.
-        const echo = spell([...value].length <= 64 ? value : trimmed);
-        if (!surfaces.every((s) => echoesExactly(s, echo))) {
-          violations.push(`${label}: does not echo the value as ${JSON.stringify(echo)}`);
+  it.each([...Map.groupBy(PROBES, (probe) => probe.name)])(
+    '%s echoes short values exactly and carries no run past 64 characters',
+    async (name, probes) => {
+      const violations: string[] = [];
+      for (const { tool, args, spell, value } of probes) {
+        const trimmed = value.trim();
+        const result = await callWithRawArgs(tool, args);
+        const { text, json } = echoSurfaces(
+          (result.structuredContent ?? {}) as Record<string, unknown>,
+          (result.content as { text?: string }[]).map((block) => block.text ?? '').join(''),
+        );
+        const surfaces = [text, json];
+        const label = `${name}, ${[...value].length} characters (${[...trimmed].slice(0, 8).join('')}…)`;
+        if ([...trimmed].length > 64) {
+          const spelled = spell?.(value) ?? value;
+          if (surfaces.some((s) => carriesPast64(s, value) || carriesPast64(s, spelled))) {
+            violations.push(`${label}: carries more than 64 characters of the value`);
+          }
+        } else if (spell) {
+          // As sent at 64 characters or fewer, else trimmed.
+          const echo = spell([...value].length <= 64 ? value : trimmed);
+          if (!surfaces.every((s) => echoesExactly(s, echo))) {
+            violations.push(`${label}: does not echo the value as ${JSON.stringify(echo)}`);
+          }
         }
       }
-    }
-    expect(violations).toEqual([]);
-  });
+      expect(violations).toEqual([]);
+    },
+  );
 });

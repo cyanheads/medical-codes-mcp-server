@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.6.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/medical-codes-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.4.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/medical-codes-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/medical-codes-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.6.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/medical-codes-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/medical-codes-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/medical-codes-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -73,13 +73,15 @@ CPT (AMA copyright) and SNOMED CT / LOINC (UMLS-license-gated) are intentionally
 
 **US scope.** ICD-10-CM and ICD-10-PCS are the US clinical modifications, not the WHO ICD-10/ICD-11 base or another country's national modification.
 
+**V codes in older records.** Check the original coding system before interpreting a result such as `V77.6`. The bundled ICD-10-CM header describes a bus passenger injury. The same spelling has a different meaning in ICD-9-CM. Auto-detected lookups in `medcode_get_code`, `medcode_check_code` and `medcode_map_codes` hierarchy walks can return a `notice` alongside the result. A successful lookup with an explicit `system` skips this warning. For an ICD-9-CM record, search the original description with `medcode_search_codes` to find current candidates.
+
 ## Capability reference
 
 ### `medcode_get_code` <sub>tool</sub>
 
 - Accepts 1–50 codes in `codes`. For one code, `{"code":"G47.33"}` also works. Each input is resolved independently, so a batch can mix systems.
 - Decodes a National Drug Code (NDC) directly to its RxNorm product — hyphenated FDA segment configurations (4-4-2, 5-3-2, 5-4-1, or the 11-digit 5-4-2) or bare 10/11 digits — offline via the bundled NDC↔RxNorm map, tagged `source: "NDC"`
-- Partial success: resolved codes in `found`, unresolved in `notFound` with a per-code reason — a bare integer that resolves nowhere is named as a possible CPT / HCPCS Level I code, which is out of scope, except a bare 10/11-digit one, which is named as an NDC no bundled drug maps to; a value in ICD-9-CM form (`250.00`, `00.1`, `E880.9`) resolves in no bundled system and is named as ICD-9-CM, which is not bundled; an ICD-10-PCS section value (`0`) looked up under `system: "ICD10PCS"` is named as a section, not a code; and a value longer than 64 characters once trimmed is not looked up. A miss echoes at most the first 64 trimmed characters of a value, plus `…`
+- Partial success: resolved codes in `found`, unresolved in `notFound` with a per-code reason — a bare integer that resolves nowhere is named as a possible CPT / HCPCS Level I code, which is out of scope, except a bare 10/11-digit one, which is named as an NDC no bundled drug maps to; a numeric or external-cause value in ICD-9-CM form (`250.00`, `00.1`, `E880.9`) resolves in no bundled system and is named as ICD-9-CM, which is not bundled; an ICD-10-PCS section value (`0`) looked up under `system: "ICD10PCS"` is named as a section, not a code; and a value longer than 64 characters once trimmed is not looked up. A miss echoes at most the first 64 trimmed characters of a value, plus `…`
 - A code written in ICD-10-CM dotted form (`A01.00`) resolves to ICD-10-CM; an explicit `system` overrides auto-detection when a value is genuinely ambiguous (an ambiguous code lists its `candidateSystems`) and skips the NDC decode; `includeHierarchy` attaches each code's parent and immediate children
 - HCPCS rows, including attached children, carry `addedDate` and `lastValidDate` as `YYYY-MM-DD`. Missing dates are `null`, including on codes outside HCPCS.
 - `alsoInSystems` names other bundled systems holding the same code string — it is a different code in each
@@ -104,7 +106,7 @@ CPT (AMA copyright) and SNOMED CT / LOINC (UMLS-license-gated) are intentionally
 - `whyNot` explains non-billable/terminated cases — a non-billable or terminated code is a successful result, not an error
 - `lastValidDate` gives the final UTC day a HCPCS code remains valid, including a scheduled date in the future. Its status becomes `terminated` the following day. Codes with no recorded last valid date return `null`.
 - A code written in ICD-10-CM dotted form (`A01.00`) resolves to ICD-10-CM; `alsoInSystems` names other bundled systems holding the same code string, since the verdict applies only to the resolved system
-- Errors: `unknown_code` (absent from the named system, or with no `system` from every bundled system, naming every system the code's shape fits (for a dotted ICD-10-CM form, ICD-10-CM alone) — under an explicit `system`, a code another bundled system holds is named as that system's code, and under `ICD10PCS` a section value (`0`) as a section that `medcode_browse_hierarchy` lists; a value in ICD-9-CM form (`250.00`, `724.2`, `00.1`, `E880.9`) resolves in no bundled system, with or without `system`, and is named as ICD-9-CM, which is not bundled; a value longer than 64 characters once trimmed is not looked up; an NDC lands here too, including a well-formed bare 10/11-digit one no bundled drug maps to, with a recovery pointing at `medcode_get_code` and `medcode_map_codes` `ndc_to_rxcui`) and `ambiguous_system` (present in multiple systems, no `system` given)
+- Errors: `unknown_code` (absent from the named system, or with no `system` from every bundled system, naming every system the code's shape fits (for a dotted ICD-10-CM form, ICD-10-CM alone) — under an explicit `system`, a code another bundled system holds is named as that system's code, and under `ICD10PCS` a section value (`0`) as a section that `medcode_browse_hierarchy` lists; a numeric or external-cause value in ICD-9-CM form (`250.00`, `724.2`, `00.1`, `E880.9`) resolves in no bundled system, with or without `system`, and is named as ICD-9-CM, which is not bundled; a value longer than 64 characters once trimmed is not looked up; an NDC lands here too, including a well-formed bare 10/11-digit one no bundled drug maps to, with a recovery pointing at `medcode_get_code` and `medcode_map_codes` `ndc_to_rxcui`) and `ambiguous_system` (present in multiple systems, no `system` given)
 
 ---
 
@@ -150,7 +152,7 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 ICD-10 / HCPCS / RxNorm-specific:
 
 - Bundled SQLite + FTS5 index — offline, keyless, deterministic; no runtime network I/O, no rate limit
-- Code-shape auto-detection routes a code to its system automatically, and a code in ICD-10-CM dotted form resolves to ICD-10-CM, a dot between two digits keeps a value from being read as an RXCUI, and a value in ICD-9-CM form (`250.00`, `00.1`, `E880.9`) resolves in no bundled system; an explicit `system` disambiguates collisions
+- Auto-detection uses code shape and membership in the bundled systems. A dot after the third character favors ICD-10-CM when it holds the code. A dot between digits rules out an RXCUI. Exclusive ICD-9-CM spellings (`250.00`, `00.1`, `E880.9`) never resolve. Pass `system` to disambiguate collisions.
 - Real billable/validity signal from the source releases — the order-file billable flag and, for HCPCS, the termination date read against the date of the call drive `medcode_check_code`, not a heuristic; RxNorm, which has no billing concept, reports `billable: null` rather than a verdict
 
 Agent-friendly output:

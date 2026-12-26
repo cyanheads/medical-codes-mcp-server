@@ -119,12 +119,7 @@ export interface PcsAxisRow {
  * is current, and there is no billable/not-billable answer to give.
  */
 export type CheckStatus =
-  | 'valid_billable'
-  | 'valid_not_billable'
-  | 'valid_header'
-  | 'valid'
-  | 'terminated'
-  | 'unknown';
+  'valid_billable' | 'valid_not_billable' | 'valid_header' | 'valid' | 'terminated' | 'unknown';
 
 /**
  * The RxClass relationship sources bundled in the class layer — all US government

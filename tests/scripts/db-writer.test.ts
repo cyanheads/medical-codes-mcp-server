@@ -148,7 +148,7 @@ describe('DbWriter', () => {
     expect(readdirSync(dirname(path))).toEqual(['index.db']);
   });
 
-  it('builds FTS indexes for one-, two-, and three-character prefixes', () => {
+  it('matches longer prefixes with only the one-character FTS prefix index', () => {
     const path = tempDbPath();
     writeBatches(path, 1, 1);
     const db = new Database(path, { readonly: true });
@@ -156,7 +156,12 @@ describe('DbWriter', () => {
       const definition = db
         .query<{ sql: string }, []>("SELECT sql FROM sqlite_schema WHERE name = 'codes_fts'")
         .get();
-      expect(definition?.sql).toMatch(/prefix\s*=\s*'1 2 3'/);
+      expect(definition?.sql).toMatch(/prefix\s*=\s*'1'/);
+      const search = db.query('SELECT code FROM codes_fts WHERE codes_fts MATCH ?');
+      for (const prefix of ['f', 'fe', 'fev', 'feve']) {
+        expect(search.all(`${prefix}*`), prefix).toEqual([{ code: 'A0000' }]);
+      }
+      expect(search.all('fex*')).toEqual([]);
     } finally {
       db.close();
     }

@@ -21,6 +21,7 @@ import {
   isBareInteger,
   isIcd9cmForm,
   isIcd10cmDisplayForm,
+  isPossibleIcd9cmVCode,
   isRxcuiForm,
   ndcCandidates,
 } from './detect.js';
@@ -79,8 +80,7 @@ interface BetterDb {
 /**
  * Open the bundled DB read-only with whichever driver the runtime provides, and
  * normalize it to {@link SqliteDb}. Bun uses the built-in `bun:sqlite`; Node uses
- * the `better-sqlite3` optional dep. The Vitest workers run under Bun, so the
- * test suite covers the `bun:sqlite` arm only.
+ * the `better-sqlite3` optional dep.
  * Both are loaded via variable-specifier dynamic import so the project typechecks
  * without `bun-types` and builds without `better-sqlite3` resolved at compile time.
  */
@@ -100,7 +100,7 @@ async function openDriver(dbPath: string): Promise<SqliteDb> {
     mod = (await import(BETTER_SQLITE3)) as typeof mod;
   } catch (err) {
     throw internalError(
-      'medical-codes-mcp-server needs a SQLite driver: the built-in `bun:sqlite` (run with Bun — the published Docker image and npm bin both do) or the `better-sqlite3` optional dependency for Node. Neither was found.',
+      'medical-codes-mcp-server needs a SQLite driver. Install the better-sqlite3 optional dependency for Node or run the server with Bun for built-in SQLite support.',
       { dbPath },
       { cause: err },
     );
@@ -290,10 +290,16 @@ function resolveDbPath(): string {
  * call inline from handlers.
  */
 export class CodeIndexService {
-  private constructor(
-    private readonly db: SqliteDb,
-    readonly dbPath: string,
-  ) {}
+  private readonly db: SqliteDb;
+  readonly dbPath: string;
+  private readonly rowByCode: SqliteStatement;
+
+  private constructor(db: SqliteDb, dbPath: string) {
+    this.db = db;
+    this.dbPath = dbPath;
+    // Membership probes run once per candidate system. Node prepares each query afresh.
+    this.rowByCode = db.query('SELECT * FROM codes WHERE system = ? AND code = ?');
+  }
 
   /**
    * Open the bundled DB read-only and assert it is a populated build. Fails fast
@@ -443,9 +449,7 @@ export class CodeIndexService {
 
   /** Fetch the raw row for a code in a specific system, or null. */
   private getRow(code: string, system: SystemId): CodeRow | null {
-    const raw = this.db
-      .query('SELECT * FROM codes WHERE system = ? AND code = ?')
-      .get(system, code) as Record<string, unknown> | undefined;
+    const raw = this.rowByCode.get(system, code) as Record<string, unknown> | undefined;
     return raw ? CodeIndexService.toCodeRow(raw) : null;
   }
 
@@ -979,7 +983,7 @@ export class CodeIndexService {
           status: 'unknown',
           lastValidDate: null,
           ...(ndcWhyNot ? { ndc: true as const } : {}),
-          whyNot,
+          whyNot: withVCodeGuidance(whyNot, trimmed),
         },
       };
     }
@@ -1902,6 +1906,15 @@ export function noMatch(systems: SystemId | readonly SystemId[], value: string):
  */
 export const ICD9CM_NOTE =
   'ICD-9-CM codes (diagnoses written NNN.NN, external causes ENNN.N, procedures NN.NN) are not bundled — find the current ICD-10-CM or ICD-10-PCS code by description with medcode_search_codes.';
+
+/** A spelling shared with bundled systems cannot identify the intended vocabulary. */
+export const V_CODE_NOTE =
+  'Check the source system. A V code can have a different meaning in ICD-9-CM. ICD-9-CM is not bundled. For an ICD-9-CM record, search by description with medcode_search_codes.';
+
+/** Keep the original miss or ambiguity and its recovery alongside the V-code hint. */
+export function withVCodeGuidance(message: string, raw: string): string {
+  return isPossibleIcd9cmVCode(raw) ? `${message} ${V_CODE_NOTE}` : message;
+}
 
 /** Where an ICD-10-PCS section value goes instead, closing {@link CodeIndexService.pcsSectionNote}. */
 export const PCS_SECTION_GUIDANCE =
