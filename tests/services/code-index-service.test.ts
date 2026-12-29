@@ -8,13 +8,8 @@
 
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 
-import {
-  CodeIndexService,
-  escapeLike,
-  noMatch,
-  toFtsMatch,
-  tokenizeQuery,
-} from '@/services/code-index/code-index-service.js';
+import { CodeIndexService } from '@/services/code-index/code-index-service.js';
+import { noMatch } from '@/services/code-index/code-miss.js';
 import {
   ICD10PCS_PARTIAL_RE,
   isIcd9cmForm,
@@ -22,6 +17,7 @@ import {
   isPossibleIcd9cmVCode,
   ndcCandidates,
 } from '@/services/code-index/detect.js';
+import { escapeLike, toFtsMatch, tokenizeQuery } from '@/services/code-index/search-query.js';
 import { ensureIndex } from '../helpers/index-fixture.ts';
 
 let svc: CodeIndexService;
@@ -204,7 +200,7 @@ describe('searchFts', () => {
   it.each([
     ['letters one byte past the limit', 'x'.repeat(49_999)],
     ['two-byte characters', 'é'.repeat(25_000)],
-    ['wildcards the pattern escapes', '%'.repeat(25_000)],
+    ['wildcards the pattern escapes', `x${'%'.repeat(25_000)}`],
   ])('answers a term whose LIKE pattern passes the limit, %s, as no match', (_shape, term) => {
     expect(svc.searchFts(term, { limit: 10 })).toEqual({ codes: [], hasMore: false });
     expect(svc.searchFts(`diabetes ${term}`, { limit: 10 })).toEqual({
@@ -218,12 +214,14 @@ describe('searchFts', () => {
   });
 
   it('answers a term past the LIKE limit through the prefix tier, as its short spelling', () => {
-    // unicode61 reads `neuropathy,` as the term `neuropathy` however many commas follow,
-    // so the prefix tier matches it; the substring tier, which adds the polyneuropathy
-    // row for the bare word, reads the commas literally and matches neither spelling.
+    // Commas split terms. Percent survives as a literal in the substring tier.
     expect(ranking('neuropathy')).toEqual(['ICD10CM:E11.40', 'ICD10CM:E11.42']);
-    expect(ranking('neuropathy,')).toEqual(['ICD10CM:E11.40']);
-    expect(ranking(`neuropathy${','.repeat(50_000)}`)).toEqual(['ICD10CM:E11.40']);
+    expect(ranking('neuropathy,')).toEqual(['ICD10CM:E11.40', 'ICD10CM:E11.42']);
+    expect(ranking(`neuropathy${','.repeat(50_000)}`)).toEqual([
+      'ICD10CM:E11.40',
+      'ICD10CM:E11.42',
+    ]);
+    expect(ranking(`neuropathy${'%'.repeat(50_000)}`)).toEqual(['ICD10CM:E11.40']);
   });
 });
 
@@ -280,12 +278,10 @@ describe('searchFts on a query that repeats a token', () => {
   describe('past 1,000 distinct tokens', () => {
     const tokens = (count: number) => Array.from({ length: count }, (_, i) => `zq${i}`);
     /** 1,000 distinct spellings that unicode61 reads as the one term `diabetes`. */
-    const MARKS = [..."!#$%&'+,./;<=>?@[\\]_`{|}~"];
-    const SPELLINGS = [
-      'diabetes',
-      ...MARKS.flatMap((a) => MARKS.map((b) => `diabetes${a}${b}`)),
-      ...MARKS.flatMap((a) => MARKS.map((b) => `${a}diabetes${b}`)),
-    ].slice(0, 1_000);
+    const SPELLINGS = Array.from(
+      { length: 1_000 },
+      (_, i) => `diabetes${i.toString(2).replaceAll('0', '%').replaceAll('1', '.')}`,
+    );
 
     it('applies the first 1,000 and counts the rest as unapplied', () => {
       expect(new Set(SPELLINGS).size).toBe(1_000);
@@ -321,6 +317,33 @@ describe('searchFts on a query that repeats a token', () => {
           hasMore: false,
           unappliedTerms: count - 1_000,
         });
+      }
+    });
+
+    it('counts each word of a punctuated term toward the 1,000', () => {
+      // 500 two-word spellings of `diabetes diabetes` fill the limit; the next term is left out.
+      const pairs = SPELLINGS.slice(0, 501).map((spelling) => `${spelling}.diabetes`);
+      expect(new Set(pairs).size).toBe(501);
+      expect(svc.searchFts(pairs.slice(0, 500).join(' '), { limit: 7 })).toEqual({
+        codes: [],
+        hasMore: false,
+      });
+      expect(svc.searchFts(pairs.join(' '), { limit: 7 })).toEqual({
+        codes: [],
+        hasMore: false,
+        unappliedTerms: 1,
+      });
+      // A term that no longer fits is left out whole, with everything after it.
+      const mixed = `${SPELLINGS.slice(0, 999).join(' ')} type.2 zzzznotaterm`;
+      const clamped = svc.searchFts(mixed, { limit: 200 });
+      expect(clamped.codes.map((hit) => `${hit.system}:${hit.code}`)).toEqual(DIABETES);
+      expect(clamped).toMatchObject({ hasMore: false, unappliedTerms: 2 });
+    });
+
+    it('matches nothing when one term holds more than 1,000 words', () => {
+      const long = Array(1_001).fill('diabetes').join('.');
+      for (const query of [long, `diabetes ${long}`, `${long} diabetes`]) {
+        expect(svc.searchFts(query, { limit: 7 })).toEqual({ codes: [], hasMore: false });
       }
     });
 
@@ -676,11 +699,18 @@ describe('browse', () => {
       if (r.kind === 'unknown_node') expect(r.reason).toMatch(/begins with/);
     }
   });
-  it('still walks a real partial prefix to the next-position axis query (#24)', () => {
-    // What the guards must NOT reject: every prefix of a code the index carries
-    // keeps reaching the axis query (empty here, since only position 1 is seeded).
+  it('walks real prefixes even on an index with only first-axis labels (#24)', () => {
     for (const node of ['0', '0D', '0DT', '0DTJ', '0DTJ4', '0DTJ4Z', '02', '02703DZ']) {
-      expect(svc.browse('ICD10PCS', node, { offset: 0, limit: 50 }).kind).toBe('axes');
+      const result = svc.browse('ICD10PCS', node, { offset: 0, limit: 50 });
+      if (node.length === 1 || node.length === 7)
+        expect(result).toMatchObject({ kind: 'axes', axes: [] });
+      else
+        expect(result).toMatchObject({
+          kind: 'codes',
+          codes: expect.arrayContaining([
+            expect.objectContaining({ code: expect.stringMatching(new RegExp(`^${node}`)) }),
+          ]),
+        });
     }
   });
 });
@@ -869,6 +899,10 @@ describe('pagination (fetchPage-backed paths)', () => {
           system: 'ICD10PCS',
           value: '0DT',
           description: 'Gastrointestinal System, Resection',
+          addedDate: null,
+          lastValidDate: null,
+          billable: false,
+          header: true,
         },
       ]);
       expect(hierarchyPage('0DT', 'parents').hits).toEqual([]);
@@ -946,7 +980,9 @@ describe('listSystems / hasRxNorm', () => {
 
 describe('toFtsMatch', () => {
   it('builds an AND of prefix-matched quoted tokens', () => {
-    expect(toFtsMatch(tokenizeQuery('type 2 diabetes'))).toBe('"type"* AND "2"* AND "diabetes"*');
+    expect(toFtsMatch(tokenizeQuery('type 2 diabetes'))).toBe(
+      `"type"* AND "2"* AND ("diabetes"* OR "diabete's")`,
+    );
   });
   it('returns null when nothing usable remains', () => {
     expect(toFtsMatch(tokenizeQuery('  ()*  '))).toBeNull();
@@ -1097,7 +1133,7 @@ describe('mapCode (RxNorm drug directions)', () => {
       '11111.2222.33',
       '11111*2222*33',
       '11111/2222/33',
-      'NDC 11111-2222-33',
+      'NDC NDC 11111-2222-33',
       '11111--2222-33',
       '11-1112-22233', // the 2-4-5 split
       '11111-222233',
@@ -1500,6 +1536,8 @@ function withoutRxNorm<T>(fn: () => T): T {
   }
 }
 
+const RXCUI_HINT =
+  'Check the RXCUI against the current RxNorm release. This index covers ingredients, brand names, clinical and branded drugs and packs.';
 const CPT_SENTENCE =
   'If this is a CPT or HCPCS Level I code, those are out of scope — this server bundles ICD-10-CM, ICD-10-PCS, HCPCS Level II, and RxNorm.';
 const CPT_SENTENCE_NO_RXNORM =
@@ -1627,7 +1665,7 @@ describe('noMatch', () => {
 describe('checkCode with no system names every shape the missed value fits', () => {
   it.each([
     // A 7-digit integer is RXCUI- and PCS-shaped; 7 digits is the commonest RXCUI length.
-    ['1049631', `No ICD-10-PCS code or RxNorm concept matches "1049631". ${CPT_SENTENCE}`],
+    ['1049631', `No ICD-10-PCS code or RxNorm concept matches "1049631". ${RXCUI_HINT}`],
     ['R9999', 'No ICD-10-CM or HCPCS Level II code matches "R9999" in the bundled release.'],
     ['A019999', 'No ICD-10-CM or ICD-10-PCS code matches "A019999" in the bundled release.'],
   ])('words the multi-shape miss %s against every shape', (code, whyNot) => {
@@ -1638,7 +1676,7 @@ describe('checkCode with no system names every shape the missed value fits', () 
     // R9999 is also HCPCS-shaped, but the ICD-10-CM display form names ICD-10-CM alone.
     ['R99.99', 'No ICD-10-CM code matches "R99.99" in the bundled release.'],
     ['U9999', 'No HCPCS Level II code matches "U9999" in the bundled release.'],
-    ['99999999', `No RxNorm concept matches "99999999". ${CPT_SENTENCE}`],
+    ['99999999', `No RxNorm concept matches "99999999". ${RXCUI_HINT}`],
     // Dots are stripped before shape detection, so this is ICD-10-PCS-shaped alone.
     ['ZZZ99.99', 'No ICD-10-PCS code matches "ZZZ99.99" in the bundled release.'],
   ])('keeps the single-shape miss %s worded as it was', (code, whyNot) => {
@@ -1656,19 +1694,19 @@ describe('checkCode with no system names every shape the missed value fits', () 
 
   it('names only the searched shapes in a build without RxNorm', () => {
     expect(withoutRxNorm(() => missReason('1049631'))).toBe(
-      `No ICD-10-PCS code matches "1049631" in the bundled release. ${CPT_SENTENCE_NO_RXNORM}`,
+      `No ICD-10-PCS code matches "1049631" in the bundled release. RxNorm is not present in this build.`,
     );
     expect(withoutRxNorm(() => missReason('99999999'))).toBe(
-      `"99999999" looks like an RxNorm RXCUI or a CPT / HCPCS Level I code. ${CPT_SENTENCE_NO_RXNORM}`,
+      '"99999999" looks like an RxNorm RXCUI. RxNorm is not present in this build.',
     );
   });
 
   it('leaves the explicit-system miss of a multi-shape value on the named system', () => {
     expect(missReason('1049631', 'ICD10PCS')).toBe(
-      `No ICD-10-PCS code matches "1049631" in the bundled release. ${CPT_SENTENCE}`,
+      `No ICD-10-PCS code matches "1049631" in the bundled release. ${RXCUI_HINT}`,
     );
     expect(missReason('1049631', 'RXNORM')).toBe(
-      `No RxNorm concept matches "1049631". ${CPT_SENTENCE}`,
+      `No RxNorm concept matches "1049631". ${RXCUI_HINT}`,
     );
     expect(missReason('R9999', 'HCPCS')).toBe(
       'No HCPCS Level II code matches "R9999" in the bundled release.',
@@ -2179,7 +2217,10 @@ describe('a value in ICD-9-CM form resolves in no bundled system', () => {
     // An external-cause spelling outside E000–E030 / E800–E999 is no ICD-9-CM code.
     const cm = svc.getByCode('E114.0');
     expect(cm.kind === 'found' && cm.row).toMatchObject({ system: 'ICD10CM', code: 'E1140' });
-    expect(svc.browse('ICD10PCS', '027', PAGE)).toMatchObject({ kind: 'axes', axes: [] });
+    expect(svc.browse('ICD10PCS', '027', PAGE)).toMatchObject({
+      kind: 'codes',
+      codes: [{ code: '02703DZ' }],
+    });
     expect(svc.browse('HCPCS', 'E0110', PAGE)).toEqual({
       kind: 'codes',
       codes: [],
@@ -2218,12 +2259,12 @@ describe('an ICD-10-PCS section value missed as a code', () => {
   it('leaves every other miss of the value as it was', () => {
     // Not a section in the fixture's axis table.
     expect(missReason('3', 'ICD10PCS')).toBe(
-      `No ICD-10-PCS code matches "3" in the bundled release. ${CPT_SENTENCE}`,
+      `No ICD-10-PCS code matches "3" in the bundled release. ${RXCUI_HINT}`,
     );
     // Only an ICD10PCS lookup reads a section.
     expect(missReason('0', 'ICD10CM')).toBe(
-      `No ICD-10-CM code matches "0" in the bundled release. ${CPT_SENTENCE}`,
+      `No ICD-10-CM code matches "0" in the bundled release. ${RXCUI_HINT}`,
     );
-    expect(missReason('0')).toBe(`No RxNorm concept matches "0". ${CPT_SENTENCE}`);
+    expect(missReason('0')).toBe(`No RxNorm concept matches "0". ${RXCUI_HINT}`);
   });
 });

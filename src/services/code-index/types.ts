@@ -57,7 +57,7 @@ export interface CodeRow {
   chapter: string | null;
   /** Storage form of the code — no dots, as it appears in the source order file. */
   code: string;
-  /** HCPCS code added date (YYYYMMDD). NULL when absent or outside HCPCS. */
+  /** Code added date (YYYYMMDD) where published or established from order files. */
   effective: string | null;
   /**
    * 1 = non-billable header/category row (ICD-10-CM categories, HCPCS range
@@ -65,6 +65,8 @@ export interface CodeRow {
    * decodes as headers all the same.
    */
   header: number;
+  /** First day a previously billable diagnosis requires a more specific code. */
+  headerFrom?: string;
   longDesc: string | null;
   /**
    * Stored parent: the ICD-10-CM code minus its last character (which can be a
@@ -165,22 +167,32 @@ export interface RxClassSourceRow {
 }
 
 /**
- * Crosswalk directions for `medcode_map_codes`. The drug directions are
- * RxNorm-backed; the class directions also read the RxClass class layer.
+ * Crosswalk directions for `medcode_map_codes`. The CMS package crosswalk
+ * is independent of RxNorm and the RxClass layer.
  */
-export type MapDirection =
-  | 'parents'
-  | 'children'
-  | 'name_to_rxcui'
-  | 'ndc_to_rxcui'
-  | 'rxcui_to_ndc'
-  | 'rxcui_to_ingredients'
-  | 'rxcui_to_brands'
-  | 'rxcui_to_classes'
-  | 'class_to_rxcuis';
+export const MAP_DIRECTIONS = [
+  'parents',
+  'children',
+  'billable_descendants',
+  'ndc_to_hcpcs',
+  'hcpcs_to_ndc',
+  'name_to_rxcui',
+  'ndc_to_rxcui',
+  'rxcui_to_ndc',
+  'rxcui_to_products',
+  'rxcui_to_ingredients',
+  'rxcui_to_brands',
+  'rxcui_to_classes',
+  'name_to_classes',
+  'class_to_rxcuis',
+] as const;
+
+/** One advertised crosswalk direction. */
+export type MapDirection = (typeof MAP_DIRECTIONS)[number];
 
 /** Map directions that read the RxClass class layer (the tool guards on hasClassLayer()). */
 export const CLASS_DIRECTIONS: readonly MapDirection[] = [
+  'name_to_classes',
   'rxcui_to_classes',
   'class_to_rxcuis',
 ] as const;
@@ -194,6 +206,7 @@ export const DRUG_DIRECTIONS: readonly MapDirection[] = [
   'name_to_rxcui',
   'ndc_to_rxcui',
   'rxcui_to_ndc',
+  'rxcui_to_products',
   'rxcui_to_ingredients',
   'rxcui_to_brands',
   ...CLASS_DIRECTIONS,

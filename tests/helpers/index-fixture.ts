@@ -19,6 +19,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, linkSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, vi } from 'vitest';
 
 import {
   getCodeIndexService,
@@ -40,6 +41,14 @@ const EMPTY_CLASS_LAYER_FIXTURE_PATH = join(
   'medical-codes.empty-class-layer.fixture.db',
 );
 const BUILDER_PATH = join(ROOT, 'scripts', 'build-fixture-db.ts');
+
+// Keep the fixture's three dated releases current unless the case moves the clock.
+beforeEach(() => {
+  vi.setSystemTime(new Date('2026-06-22T12:00:00Z'));
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 /**
  * Refuse to run against a fixture built before the script that defines its rows.

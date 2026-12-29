@@ -276,9 +276,9 @@ describe('medcode_search_codes', () => {
     expect(readCommonMark(contentText(many))).toContain(total);
 
     // 1,000 spellings the index reads as one term, then one that matches nothing.
-    const marks = [..."!#$%&'+,./;<=>?@[\\]_`{|}~"];
-    const spellings = marks.flatMap((a) =>
-      marks.flatMap((b) => [`diabetes${a}${b}`, `${a}diabetes${b}`]),
+    const spellings = Array.from(
+      { length: 999 },
+      (_, i) => `diabetes${i.toString(2).replaceAll('0', '%').replaceAll('1', '.')}`,
     );
     const hits = await runToolContract(searchCodesTool, {
       query: `diabetes ${spellings.slice(0, 999).join(' ')} zzzznotaterm`,
@@ -289,6 +289,19 @@ describe('medcode_search_codes', () => {
       notice: CLAMP,
     });
     expect(readCommonMark(contentText(hits))).toContain(CLAMP);
+
+    // A punctuated term spends one of the 1,000 for each word in it.
+    const words = await runToolContract(searchCodesTool, {
+      query: Array.from({ length: 400 }, (_, i) => `${i}.1.1.1`).join(' '),
+    } as never);
+    const counted =
+      'A search applies at most 1,000 distinct terms: the first 250 of this query’s 400 were applied, and the rest were not. Each word in a term counts, so 2.5 counts as two.';
+    expect(
+      (words.structuredContent as { notice?: string }).notice?.startsWith(
+        `${counted} No codes matched`,
+      ),
+    ).toBe(true);
+    expect(readCommonMark(contentText(words))).toContain(counted);
   });
 
   it('names the system filter in the empty-result notice so the caller can widen it', async () => {
@@ -370,6 +383,9 @@ describe('auto-detection of a colliding code in ICD-10-CM display form', () => {
     expect(checkCodeTool.output.parse(result.structuredContent)).toEqual({
       system: 'ICD10CM',
       code: 'A01.00',
+      releaseId: 'ICD-10-CM FY2026 (fixture)',
+      effectiveStart: '2025-10-01',
+      effectiveEnd: '2026-09-30',
       status: 'valid_billable',
       billable: true,
       whyNot: null,
@@ -404,6 +420,15 @@ describe('auto-detection of a colliding code in ICD-10-CM display form', () => {
       hits: [{ system: 'ICD10CM', value: 'A01.0' }],
     });
     expect(renderedText(result)).toContain(ALSO_IN_HCPCS);
+  });
+
+  it('tells a search for the undotted A0100 to decode it with a system', async () => {
+    const res = await runToolContract(searchCodesTool, { query: 'A0100' });
+    const { notice } = res.structuredContent as { notice: string };
+    expect(notice).toContain('"A0100" is a code in ICD10CM and HCPCS');
+    expect(notice).toContain('Pass one of them as system');
+    const held = await runToolContract(searchCodesTool, { query: 'E11.9' });
+    expect((held.structuredContent as { notice: string }).notice).not.toContain('as system');
   });
 
   // get_code's side of the undotted form is tabled with the rest of #58 below.
@@ -653,15 +678,16 @@ describe('medcode_browse_hierarchy', () => {
     expect(notice).toMatch(/leaf code/i);
   });
 
-  it('returns empty axes plus a context-dependent notice for a partial ICD-10-PCS node', async () => {
+  it('lists the tables under a two-character ICD-10-PCS prefix', async () => {
     const ctx = createMockContext({ errors: browseHierarchyTool.errors });
     const out = await browseHierarchyTool.handler(
       browseHierarchyTool.input.parse({ system: 'ICD10PCS', node: '0D' }),
       ctx,
     );
-    expect(out.kind).toBe('axes');
+    expect(out.kind).toBe('codes');
     expect(out.axes).toEqual([]);
-    expect(getEnrichment(ctx)?.notice).toMatch(/context-dependent|not enumerable/i);
+    expect(out.codes).toMatchObject([{ code: '0DT', header: true, billable: false }]);
+    expect(getEnrichment(ctx)?.notice).toBeUndefined();
   });
 
   it('steers to search/get_code/map_codes when browsing the flat RXNORM vocabulary', async () => {
@@ -1171,6 +1197,7 @@ describe('medcode_map_codes — a field the direction does not use is rejected',
   const SOURCES = {
     parents: 'E11.9',
     children: 'A00',
+    billable_descendants: 'E11',
     name_to_rxcui: 'a',
     ndc_to_rxcui: '11111-2222-33',
     rxcui_to_ndc: '1049640',
@@ -1181,10 +1208,11 @@ describe('medcode_map_codes — a field the direction does not use is rejected',
     class_to_rxcuis: 'N0000008836',
   } as const;
   const DIRECTIONS = Object.keys(SOURCES) as (keyof typeof SOURCES)[];
-  const HIERARCHY = new Set(['parents', 'children']);
+  const HIERARCHY = new Set(['parents', 'children', 'billable_descendants']);
   const CLASS = new Set(['rxcui_to_classes', 'class_to_rxcuis']);
   const PAGINATED = new Set([
     'children',
+    'billable_descendants',
     'name_to_rxcui',
     'rxcui_to_ndc',
     'rxcui_to_classes',
@@ -1349,6 +1377,8 @@ describe('medcode_map_codes — a field the direction does not use is rejected',
   });
 });
 
+const RXCUI_HINT =
+  'Check the RXCUI against the current RxNorm release. This index covers ingredients, brand names, clinical and branded drugs and packs.';
 const CPT_SENTENCE =
   'If this is a CPT or HCPCS Level I code, those are out of scope — this server bundles ICD-10-CM, ICD-10-PCS, HCPCS Level II, and RxNorm.';
 const CPT_SENTENCE_NO_RXNORM =
@@ -1462,7 +1492,7 @@ describe('medcode_map_codes — an NDC where a code or an RXCUI belongs', () => 
       const error = envelopeOf(result);
       expect(error.code).toBe(JsonRpcErrorCode.NotFound);
       expect(error.data?.reason).toBe('no_mapping');
-      const message = `"${from}" is a valid NDC format but no bundled drug maps to it${normalized}.`;
+      const message = `"${from}" is a valid NDC format but no bundled drug maps to it${normalized}. The RxNorm index covers current packages only. A miss does not establish discontinuation.`;
       expect(error.message).toBe(message);
       expect(error.message).toBe((await mapError({ from, direction: 'ndc_to_rxcui' })).message);
       const hint = error.data?.recovery?.hint ?? '';
@@ -1622,7 +1652,7 @@ describe('medcode_get_code — a bare integer that resolves nowhere', () => {
       const result = await runToolContract(getCodeTool, args as never);
       expect(result.isError).toBeFalsy();
       const out = result.structuredContent as { notFound: { code: string; reason: string }[] };
-      const reason = `"${code}" is a valid NDC format but no bundled drug maps to it${normalized}.`;
+      const reason = `"${code}" is a valid NDC format but no bundled drug maps to it${normalized}. The RxNorm index covers current packages only. A miss does not establish discontinuation.`;
       expect(out.notFound).toEqual([{ code, reason }]);
       const text = contentText(result);
       expect(text).toContain(reason);
@@ -1661,7 +1691,7 @@ describe('medcode_get_code — a bare integer that resolves nowhere', () => {
       expect(result.isError).toBe(true);
       const error = envelopeOf(result);
       expect(error.data?.reason).toBe('unknown_code');
-      const message = `"${code}" is a National Drug Code (NDC) — a package identifier, not a code in any bundled code system, so it has no validity or billing verdict. It is well-formed, but no bundled drug maps to it${normalized}.`;
+      const message = `"${code}" is a National Drug Code (NDC) — a package identifier, not a code in any bundled code system, so it has no validity or billing verdict. It is well-formed, but no bundled drug maps to it${normalized}. The RxNorm index covers current packages only. A miss does not establish discontinuation.`;
       expect(error.message).toBe(message);
       const hint = error.data?.recovery?.hint ?? '';
       expect(hint).toContain('ndc_to_rxcui');
@@ -1875,14 +1905,16 @@ describe('an ICD-10-PCS section value passed back as a code under system ICD10PC
     );
     expect(renderedText(result)).toContain(error.message);
 
-    // A one-digit value the axis table does not hold keeps the CPT sentence.
+    // A single digit outside the section table is not a possible CPT code.
     const other = await caught(() =>
       getCodeTool.handler(
         getCodeTool.input.parse({ codes: ['3'], system: 'ICD10PCS' }),
         createMockContext({ errors: getCodeTool.errors }),
       ),
     );
-    expect(other.message).toContain(`Bare integers with no match: "3". ${CPT_SENTENCE}`);
+    expect(other.message).toContain(
+      `No ICD-10-PCS code matches "3" in the bundled release. ${RXCUI_HINT}`,
+    );
     expect(other.message).not.toContain('section');
   });
 
@@ -1912,12 +1944,14 @@ describe('an ICD-10-PCS section value passed back as a code under system ICD10PC
     },
   );
 
-  it('keeps the CPT sentence on map_codes for a value that is no section', async () => {
+  it('keeps a value that is no section out of CPT guidance', async () => {
     const err = await mapEnvelope({ from: '3', direction: 'parents', system: 'ICD10PCS' });
-    expect(err.message).toBe(`No bundled code matches "3". ${CPT_SENTENCE}`);
+    expect(err.message).toBe(
+      `No ICD-10-PCS code matches "3" in the bundled release. ${RXCUI_HINT}`,
+    );
     // Without a system the value is read as an RXCUI, so the section reading stays out.
     const auto = await mapEnvelope({ from: '0', direction: 'parents' });
-    expect(auto.message).toBe(`No bundled code matches "0". ${CPT_SENTENCE}`);
+    expect(auto.message).toBe(`No RxNorm concept matches "0". ${RXCUI_HINT}`);
   });
 });
 
@@ -2070,7 +2104,7 @@ describe('medcode_map_codes — ndc_to_rxcui accepts only what get_code decodes'
     '11111 2222 33',
     '11111.2222.33',
     '11111*2222*33',
-    'NDC 11111-2222-33',
+    'NDC NDC 11111-2222-33',
     '11111--2222-33',
     '11111/2222/33',
   ])('throws no_mapping for %j, which get_code also refuses', async (spelling) => {
@@ -2260,6 +2294,9 @@ describe('a HCPCS code before and after its last valid date', () => {
     expect(checkCodeTool.output.parse(result.structuredContent)).toEqual({
       system: 'HCPCS',
       code: 'K0552',
+      releaseId: 'HCPCS 2026 (fixture)',
+      effectiveStart: '2026-01-01',
+      effectiveEnd: '2026-12-31',
       status: 'valid_billable',
       billable: true,
       whyNot,
@@ -2438,23 +2475,23 @@ describe('medcode_map_codes — an ndc_to_rxcui miss says which case it is', () 
   it.each([
     ['11-1112-22233', `"11-1112-22233" ${NDC_MALFORMED_TAIL}`, /FDA segment configurations/],
     [
-      'NDC 11111-2222-33',
-      `"NDC 11111-2222-33" ${NDC_MALFORMED_TAIL}`,
+      'NDC NDC 11111-2222-33',
+      `"NDC NDC 11111-2222-33" ${NDC_MALFORMED_TAIL}`,
       /FDA segment configurations/,
     ],
     [
       '99999-8888-77',
-      '"99999-8888-77" is a valid NDC format but no bundled drug maps to it (normalized 99999888877).',
+      '"99999-8888-77" is a valid NDC format but no bundled drug maps to it (normalized 99999888877). The RxNorm index covers current packages only. A miss does not establish discontinuation.',
       /no product for this package/,
     ],
     [
       '99999888877',
-      '"99999888877" is a valid NDC format but no bundled drug maps to it (normalized 99999888877).',
+      '"99999888877" is a valid NDC format but no bundled drug maps to it (normalized 99999888877). The RxNorm index covers current packages only. A miss does not establish discontinuation.',
       /no product for this package/,
     ],
     [
       '9999988887',
-      '"9999988887" is a valid NDC format but no bundled drug maps to it.',
+      '"9999988887" is a valid NDC format but no bundled drug maps to it. The RxNorm index covers current packages only. A miss does not establish discontinuation.',
       /no product for this package/,
     ],
   ])('words the miss for %j on both surfaces', async (from, message, hintShape) => {
@@ -2543,7 +2580,7 @@ describe('medcode_map_codes — rxcui_to_classes', () => {
     expect(out).toMatchObject({ resolvedSystem: 'RXNORM', hits: [] });
     expect(enrich).toMatchObject({ truncated: false, shown: 0 });
     expect(enrich?.notice).toBe(
-      '"202433" resolved in RXNORM but has no rxcui_to_classes — no bundled RxClass source classifies it or its ingredients. Brand-name concepts carry no classes: find the brand\'s products with direction name_to_rxcui and map one of those, or map an ingredient\'s RXCUI.',
+      '"202433" resolved in RXNORM but has no rxcui_to_classes — RxClass attaches classes to ingredients and drug products, never to a brand name. Map one of the brand\'s products (direction rxcui_to_products) or ingredients (direction rxcui_to_ingredients).',
     );
   });
 
@@ -2573,7 +2610,7 @@ describe('medcode_map_codes — rxcui_to_classes', () => {
       expect(enrich?.notice).toContain('an ingredient (IN)');
       expect(enrich?.notice).toContain(where);
       expect(enrich?.notice).toContain(caution);
-      expect(enrich?.notice).toContain('name_to_rxcui');
+      expect(enrich?.notice).toContain('rxcui_to_products');
       expect(enrich?.notice).not.toContain('on itself or its ingredients');
     },
   );
@@ -2612,7 +2649,7 @@ describe('medcode_map_codes — rxcui_to_classes', () => {
   });
 
   it.each([
-    ['999999', `No bundled code matches "999999". ${CPT_SENTENCE}`],
+    ['999999', `No RxNorm concept matches "999999". ${RXCUI_HINT}`],
     ['11111222233', '"11111222233" is a National Drug Code (NDC), not an RXCUI.'],
     ['N0000008836', '"N0000008836" is an RxClass class ID, not an RXCUI.'],
     ['RxNorm', '"RxNorm" is a code system, not a code.'],

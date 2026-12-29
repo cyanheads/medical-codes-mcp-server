@@ -52,6 +52,8 @@ import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { createDbWriter, type DbWriter } from './_db-writer.ts';
+import { ingestCrosswalk } from './ingest/cms-crosswalk.ts';
+import { ingestCodeHistory, pcsNewCodes } from './ingest/code-history.ts';
 import {
   hcpcsRelease,
   hcpcsSectionRows,
@@ -66,6 +68,7 @@ import {
   type RxNavConcept,
   type RxNavProduct,
 } from './ingest/parsers.ts';
+import { ingestTabular } from './ingest/tabular.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -108,6 +111,24 @@ function ingestIcd10cm(w: DbWriter, dir: string, fy: string): boolean {
   const file = findFile(dir, 'icd10cm-order', 'icd10cm_order');
   if (!file) return false;
   const rows = parseIcd10cmOrder(readFileSync(file, 'utf-8'));
+  // Pair the April order file with the October baseline. A new header is
+  // billable before April only if October actually listed it as a leaf.
+  const baseline = findFile(join(dir, 'october'), 'icd10cm-order', 'icd10cm_order');
+  if (baseline) {
+    const prior = new Map(
+      parseIcd10cmOrder(readFileSync(baseline, 'utf8')).map((row) => [row.code, row]),
+    );
+    for (const row of rows) {
+      const previous = prior.get(row.code);
+      if (!previous) row.effective = `${fy}0401`;
+      else if (previous.billable && row.header) row.headerFrom = `${fy}0401`;
+      prior.delete(row.code);
+    }
+    if (prior.size)
+      throw new Error(
+        `The midyear order file omits ${prior.size} October diagnoses. Reconcile their last valid dates before rebuilding.`,
+      );
+  }
   w.begin();
   for (const r of rows) w.addCode(r);
   // No addenda overlay: the published FY order file already incorporates the
@@ -120,7 +141,7 @@ function ingestIcd10cm(w: DbWriter, dir: string, fy: string): boolean {
   w.commit();
   w.writeMeta({
     system: 'ICD10CM',
-    releaseId: `ICD-10-CM FY${fy}`,
+    releaseId: `ICD-10-CM FY${fy}${baseline ? ' (April update)' : ''}`,
     effectiveStart: `${Number(fy) - 1}-10-01`,
     effectiveEnd: `${fy}-09-30`,
     codeCount: w.countFor('ICD10CM'),
@@ -134,12 +155,30 @@ function ingestIcd10pcs(w: DbWriter, dir: string, fy: string): boolean {
   const file = findFile(dir, 'icd10pcs_order', 'icd10pcs-order');
   if (!file) return false;
   const rows = parseIcd10pcsOrder(readFileSync(file, 'utf-8'));
+  const baseline = findFile(join(dir, 'october'), 'icd10pcs_order', 'icd10pcs-order');
+  if (baseline) {
+    const prior = new Set(
+      parseIcd10pcsOrder(readFileSync(baseline, 'utf8')).map((row) => row.code),
+    );
+    const changes = new Map<string, string>();
+    for (const { code, effective } of pcsNewCodes(join(dir, 'icd10pcs_conversion_table.txt'))) {
+      const previous = changes.get(code);
+      if (!previous || effective > previous) changes.set(code, effective);
+    }
+    for (const row of rows) {
+      if (prior.delete(row.code) || !row.billable) continue;
+      const start = changes.get(row.code);
+      if (!start) throw new Error(`Missing conversion date for new ICD-10-PCS code ${row.code}`);
+      row.effective = start;
+    }
+    if (prior.size)
+      throw new Error(
+        `The midyear order file omits ${prior.size} October procedures. Reconcile their last valid dates before rebuilding.`,
+      );
+  }
   w.begin();
   for (const r of rows) w.addCode(r);
-  // pcs_axes: the position-1 Section axis from the tabular XML (when present).
-  // Only position 1 is baked — positions 2-7 are context-dependent (see
-  // parseIcd10pcsAxes); browse surfaces Sections at the top level and a notice
-  // for deeper positions rather than storing wrong per-position meanings.
+  // Section labels are global. The second axis is keyed by section in ingestTabular.
   const tablesXml = findFile(dir, 'icd10pcs_tables', 'icd10pcs-tables');
   let axisCount = 0;
   if (tablesXml) {
@@ -151,7 +190,7 @@ function ingestIcd10pcs(w: DbWriter, dir: string, fy: string): boolean {
   w.commit();
   w.writeMeta({
     system: 'ICD10PCS',
-    releaseId: `ICD-10-PCS FY${fy}`,
+    releaseId: `ICD-10-PCS FY${fy}${baseline ? ' (April update)' : ''}`,
     effectiveStart: `${Number(fy) - 1}-10-01`,
     effectiveEnd: `${fy}-09-30`,
     codeCount: w.countFor('ICD10PCS'),
@@ -175,7 +214,7 @@ function ingestHcpcs(w: DbWriter, dir: string): boolean {
   // browsable category headers. The ANWEB file carries no row for the buckets,
   // so without these the HCPCS hierarchy top level is unreachable — see
   // `hcpcsSectionRows`. Seeded from the first letters actually present.
-  for (const b of hcpcsSectionRows(rows.map((r) => r.code.charAt(0)))) w.addCode(b);
+  for (const b of hcpcsSectionRows(rows.flatMap((r) => (r.parent ? [r.parent] : [])))) w.addCode(b);
   w.commit();
   w.writeMeta({
     system: 'HCPCS',
@@ -308,6 +347,9 @@ function main(): void {
     rxclass: ingestRxClass(w, fromDir, rxnormConcepts), // needs RxNorm + <dir>/rxclass/
   };
 
+  ingestTabular(w.db, fromDir, fy);
+  ingestCodeHistory(w.db, fromDir, fy);
+  ingestCrosswalk(w.db, fromDir);
   w.finalize();
 
   const any = Object.values(built).some(Boolean);

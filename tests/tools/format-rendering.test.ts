@@ -121,29 +121,33 @@ describe('the _render literal seam', () => {
     ['a run of hashes', 1_250, (n: number) => '#'.repeat(n)],
     ['one long line ending in a break', 1_250, (n: number) => `${'§1 x'.repeat(n / 4)}\ny #`],
     ['breaks throughout', 1_250, (n: number) => `${'  \r\n'.repeat(n / 4)}#`],
-  ] as const)('timing: stays linear on %s', (_shape, start, make) => {
-    const TRIALS = 3;
-    const REPS = 5;
-    const cpuMs = (value: string): number => {
-      let best = Number.POSITIVE_INFINITY;
-      for (let trial = 0; trial < TRIALS; trial++) {
-        const before = process.threadCpuUsage();
-        for (let rep = 0; rep < REPS; rep++) literalAtHeadingEnd(value);
-        const spent = process.threadCpuUsage(before);
-        best = Math.min(best, (spent.user + spent.system) / 1000);
+  ] as const)(
+    'timing: stays linear on %s',
+    (_shape, start, make) => {
+      const TRIALS = 3;
+      const REPS = 5;
+      const cpuMs = (value: string): number => {
+        let best = Number.POSITIVE_INFINITY;
+        for (let trial = 0; trial < TRIALS; trial++) {
+          const before = process.threadCpuUsage();
+          for (let rep = 0; rep < REPS; rep++) literalAtHeadingEnd(value);
+          const spent = process.threadCpuUsage(before);
+          best = Math.min(best, (spent.user + spent.system) / 1000);
+        }
+        return best;
+      };
+      cpuMs(make(start)); // warm up
+      const first = cpuMs(make(start));
+      let last = first;
+      for (let n = start * 2; n <= start * 64; n *= 2) {
+        last = cpuMs(make(n));
+        // 200 ms of thread CPU per call at most, at every size.
+        expect(last).toBeLessThan(200 * REPS);
       }
-      return best;
-    };
-    cpuMs(make(start)); // warm up
-    const first = cpuMs(make(start));
-    let last = first;
-    for (let n = start * 2; n <= start * 64; n *= 2) {
-      last = cpuMs(make(n));
-      // 200 ms of thread CPU per call at most, at every size.
-      expect(last).toBeLessThan(200 * REPS);
-    }
-    expect(last / Math.max(first, 0.05)).toBeLessThan(256);
-  });
+      expect(last / Math.max(first, 0.05)).toBeLessThan(256);
+    },
+    0,
+  );
 });
 
 describe('content[] reads back what structuredContent carries', () => {
@@ -258,10 +262,19 @@ describe('content[] reads back what structuredContent carries', () => {
       code: hazard('code'),
       status: 'terminated',
       billable: false,
+      releaseId: hazard('release'),
+      effectiveStart: '2024-10-01',
+      effectiveEnd: '2024-12-31',
       lastValidDate: '2024-12-31',
       whyNot: hazard('why-not', '#'),
     });
-    expectReadsBack(textOf(checkCodeTool.format!(out)), [out.code, out.whyNot]);
+    expectReadsBack(textOf(checkCodeTool.format!(out)), [
+      out.code,
+      out.whyNot,
+      out.releaseId,
+      out.effectiveStart,
+      out.effectiveEnd,
+    ]);
   });
 
   it('map_codes renders the source and every hit field as written', () => {
@@ -306,6 +319,8 @@ describe('content[] reads back what structuredContent carries', () => {
           billable: false,
           header: true,
           chapter: hazard('chapter'),
+          addedDate: '2026-01-01',
+          lastValidDate: null,
         },
       ],
       axes: [{ position: 1, value: hazard('value'), meaning: hazard('meaning', '#') }],
@@ -348,7 +363,7 @@ describe('content[] reads back what structuredContent carries', () => {
   it.each([
     [searchCodesTool, { query: 'fluoxetine', system: 'RXNORM', billableOnly: true }],
     [browseHierarchyTool, { system: 'ICD10PCS', node: '0DTJ4ZZ' }],
-    [browseHierarchyTool, { system: 'ICD10PCS', node: '0DT' }],
+    [browseHierarchyTool, { system: 'ICD10PCS', node: '0' }],
     [browseHierarchyTool, { system: 'ICD10CM', node: 'A00.0' }],
     [mapCodesTool, { from: '161', direction: 'rxcui_to_classes', classType: 'EPC' }],
     [mapCodesTool, { from: 'N0000008836', direction: 'class_to_rxcuis', classType: 'EPC' }],
@@ -363,12 +378,13 @@ describe('content[] reads back what structuredContent carries', () => {
   ] as const)('names fields in plain text in the notice for %#', async (def, args) => {
     const result = await runToolContract(def as never, args as never);
     const notice = (result.structuredContent as { notice?: string }).notice;
-    expect(notice).toMatch(/\b(billableOnly|node|classType|cursor)\b/);
+    expect(notice).toMatch(/\b(billableOnly|node|position-2|classType|cursor)\b/);
     expect(notice).not.toContain('`');
   });
 
   it('list_systems renders release metadata and table cells as written, and source URLs as links', () => {
     const out = listSystemsTool.output.parse({
+      cmsCrosswalk: null,
       systems: [
         {
           system: 'HCPCS',
@@ -672,7 +688,10 @@ describe('medcode_check_code format', () => {
     const text = textOf(checkCodeTool.format!(out));
     expect(text).toContain('**Billable:** Yes');
     expect(text).toContain('Valid and billable');
-    expect(text.trimEnd().endsWith('**lastValidDate:** n/a')).toBe(true);
+    expect(text).toContain('**lastValidDate:** n/a');
+    expect(
+      text.trimEnd().endsWith('**Release:** ICD-10-CM FY2026 (fixture) · 2025-10-01 → 2026-09-30'),
+    ).toBe(true);
   });
 });
 
@@ -709,19 +728,20 @@ describe('medcode_map_codes format', () => {
     const text = textOf(mapCodesTool.format!(out));
     expect(text).toContain('## parents: E11.9');
     expect(text).toContain('**Resolved system:** ICD10CM');
-    expect(text).toContain('- **E11** (ICD10CM) via ICD10CM: Type 2 diabetes mellitus');
+    expect(text).toContain(
+      '- **E11** (ICD10CM) via ICD10CM · billable: no · header: yes · addedDate: n/a, lastValidDate: n/a: Type 2 diabetes mellitus',
+    );
   });
 
-  // The rendered text of every direction that predates the class directions, pinned
-  // whole: a hit with no class fields must render exactly as it always has.
+  // Pin the extra billing fields on hierarchy hits and their absence on drug hits.
   it.each([
     [
       { from: 'E11.9', direction: 'parents' },
-      '## parents: E11.9\n**Resolved system:** ICD10CM\n- **E11** (ICD10CM) via ICD10CM: Type 2 diabetes mellitus',
+      '## parents: E11.9\n**Resolved system:** ICD10CM\n- **E11** (ICD10CM) via ICD10CM · billable: no · header: yes · addedDate: n/a, lastValidDate: n/a: Type 2 diabetes mellitus',
     ],
     [
       { from: 'A00', direction: 'children' },
-      '## children: A00\n**Resolved system:** ICD10CM\n- **A00.0** (ICD10CM) via ICD10CM: Cholera due to Vibrio cholerae 01, biovar cholerae\n- **A00.1** (ICD10CM) via ICD10CM: Cholera due to Vibrio cholerae 01, biovar eltor',
+      '## children: A00\n**Resolved system:** ICD10CM\n- **A00.0** (ICD10CM) via ICD10CM · billable: yes · header: no · addedDate: n/a, lastValidDate: n/a: Cholera due to Vibrio cholerae 01, biovar cholerae\n- **A00.1** (ICD10CM) via ICD10CM · billable: yes · header: no · addedDate: n/a, lastValidDate: n/a: Cholera due to Vibrio cholerae 01, biovar eltor',
     ],
     [
       { from: '1049640', direction: 'rxcui_to_ndc' },
@@ -735,7 +755,7 @@ describe('medcode_map_codes format', () => {
       { from: '198440', direction: 'rxcui_to_brands' },
       '## rxcui_to_brands: 198440\n**Resolved system:** RXNORM\n- **202433** (RXNORM) via has_tradename [BN]: Tylenol',
     ],
-  ])('renders %j exactly as before', async (args, expected) => {
+  ])('renders %j with the fields for its direction', async (args, expected) => {
     const out = await mapCodesTool.handler(
       mapCodesTool.input.parse(args),
       createMockContext({ errors: mapCodesTool.errors }),

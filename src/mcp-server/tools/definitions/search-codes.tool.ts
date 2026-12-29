@@ -1,14 +1,12 @@
 /**
- * @fileoverview medcode_search_codes — find codes whose official descriptions
- * match a described concept, via full-text search over the bundled index.
- * Filter by system, billable status, and chapter. The reverse of
- * medcode_get_code: you have a clinical description and need the code.
+ * @fileoverview Search titles and direct ICD-10-CM inclusion terms, or list codes by date.
  * @module mcp-server/tools/definitions/search-codes.tool
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { getCodeIndexService, MAX_QUERY_TERMS } from '@/services/code-index/code-index-service.js';
-import { ECHO_MAX_CHARS, echoValue, quoteValue } from '@/services/code-index/echo.js';
+import { getCodeIndexService } from '@/services/code-index/code-index-service.js';
+import { ECHO_MAX_CHARS, echoValue, isOverlong, quoteValue } from '@/services/code-index/echo.js';
+import { MAX_QUERY_TERMS, tokenizeQuery } from '@/services/code-index/search-query.js';
 import { SYSTEM_IDS, SYSTEM_LABELS, SYSTEM_TRAITS } from '@/services/code-index/types.js';
 import { encodeNextCursor, resolvePage } from './_pagination.js';
 import { literal, renderCodeLine, renderHcpcsDates } from './_render.js';
@@ -19,49 +17,89 @@ const SOURCE_URL =
 
 const MAX_TERMS = MAX_QUERY_TERMS.toLocaleString('en-US');
 
+const dateBound = z
+  .union([
+    z.iso.date().describe('Calendar date in YYYY-MM-DD format.'),
+    z.string().trim().length(0).describe('A blank date leaves this bound unset.'),
+  ])
+  .optional();
+
+/** Name how many terms ran, and why it was under the limit when punctuated terms spent it. */
+function termLimitNotice(query: string, unappliedTerms: number) {
+  const total = tokenizeQuery(query).length;
+  const applied = total - unappliedTerms;
+  const why = applied < MAX_QUERY_TERMS ? ' Each word in a term counts, so 2.5 counts as two.' : '';
+  return `A search applies at most ${MAX_TERMS} distinct terms: the first ${applied.toLocaleString('en-US')} of this query’s ${total.toLocaleString('en-US')} were applied, and the rest were not.${why}`;
+}
+
+/** Decode only whole inputs the same index actually holds. */
+function codeHint(query: string) {
+  if (!query || isOverlong(query)) return;
+  const svc = getCodeIndexService();
+  if (svc.getByNdc(query).kind === 'found')
+    return `${quoteValue(query)} is a mapped NDC. Use medcode_get_code and omit system to decode it.`;
+  const result = svc.getByCode(query);
+  if (result.kind === 'not_found') return;
+  const systems = result.kind === 'found' ? [result.row.system, ...result.alsoIn] : result.systems;
+  const scope = result.kind === 'ambiguous' ? ' Pass one of them as system.' : '';
+  return `${quoteValue(query)} is a code in ${systems.join(' and ')}. Use medcode_get_code to decode it.${scope}`;
+}
+
 export const searchCodesTool = tool('medcode_search_codes', {
   title: 'Search Medical Codes',
   description:
-    'Find US medical codes whose official descriptions match a described concept, via full-text search over the bundled index. Every search term must appear — matched first as a token prefix, then as a substring so inflected and compound forms are also found (a "neuropathy" search surfaces "mononeuropathy"/"polyneuropathy" siblings too, not only a standalone "neuropathy" token). An RxNorm concept matches on its drug name alone, never its term type (SBD, IN, …) — narrow by type with `chapter`. Filter by `system` (ICD10CM/ICD10PCS/HCPCS/RXNORM), `billableOnly` to exclude headers/categories and terminated HCPCS codes, and `chapter`. Use when you have a clinical description and need the code — the reverse of medcode_get_code. Results echo the resolved system per row for chaining, rank exact prefix matches ahead of substring-only matches with a deterministic tie-break, and disclose truncation with a `nextCursor`: pass it back as `cursor` to page through the full ranked set.',
+    'Find US medical codes by description or by date. Supply query, addedSince or endedSince. Text search ranks token prefixes before substrings (neuropathy also finds polyneuropathy), then searches individual ICD-10-CM inclusion terms when indexed. Each result gives the official title and, for inclusion-only hits, matchedTerm. RxNorm matches drug names only. Filter by system, billableOnly or chapter (ICD-10-CM first letter, PCS section, HCPCS range or MODIFIER, RxNorm term type). Without query, results sort by added date if requested, else last valid date, then system and code. Pass nextCursor as cursor with the same filters for the next page. Check notices for expired releases. To decode a known code use medcode_get_code.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   sourceUrl: SOURCE_URL,
 
-  input: z.object({
-    query: nonBlankString('query').describe(
-      `Clinical description to match, e.g. "type 2 diabetes with neuropathy". Must not be blank or whitespace-only. A search applies at most its first ${MAX_TERMS} distinct terms (a repeated term counts once); past that, \`notice\` says how many distinct terms the query carried and that the rest were not applied.`,
-    ),
-    system: z
-      .enum(SYSTEM_IDS)
-      .optional()
-      .describe('Restrict results to one system. Omit to search all bundled systems.'),
-    billableOnly: z
-      .boolean()
-      .default(false)
-      .describe(
-        'When true, return only billable leaf codes (exclude headers/categories and HCPCS codes whose last valid date has passed). RxNorm has no billing concept, so this excludes every RxNorm concept.',
+  input: z
+    .object({
+      query: nonBlankString('query')
+        .optional()
+        .describe(
+          `Clinical description, e.g. "type 2 diabetes with neuropathy". Required unless a date bound is supplied. Must not be blank or whitespace-only. Punctuation separates words. All terms must match, ignoring "the" beside other terms and accepting forms like 500mg, covid19 and parkinsons. Only the first ${MAX_TERMS} distinct terms apply, counting each word in a term like 2.5, with a notice for the rest.`,
+        ),
+      addedSince: dateBound.describe(
+        'Include codes with a known addedDate on or after this YYYY-MM-DD date. Blank means omitted.',
       ),
-    chapter: z
-      .string()
-      .optional()
-      .describe(
-        `Restrict to a chapter/range bucket (the value from a code's \`chapter\` field). Case-insensitive: surrounding whitespace is trimmed and the value is upper-cased to match how chapters are stored, and \`appliedFilters.chapter\` echoes the upper-cased value that actually ran, cut to its first ${ECHO_MAX_CHARS} characters and "…" past that length. A blank or whitespace-only value carries no filtering intent and is treated as omitted, which the response discloses as \`appliedFilters.chapter: null\`.`,
+      endedSince: dateBound.describe(
+        'Include codes with a known lastValidDate on or after this YYYY-MM-DD date, including future dates. Blank means omitted.',
       ),
-    limit: z
-      .number()
-      .int()
-      .min(1)
-      .max(200)
-      .optional()
-      .describe(
-        "Max codes per page. Defaults to the server's MEDCODE_MAX_RESULTS (50), ceiling 200.",
-      ),
-    cursor: z
-      .string()
-      .optional()
-      .describe(
-        "Opaque continuation token from a previous response's `nextCursor`, to fetch the next page of the same ranked result set. Omit for the first page.",
-      ),
-  }),
+      system: z
+        .enum(SYSTEM_IDS)
+        .optional()
+        .describe('Restrict results to one system. Omit to search all bundled systems.'),
+      billableOnly: z
+        .boolean()
+        .default(false)
+        .describe(
+          'When true, return only billable leaf codes (exclude headers, modifiers, future codes and codes past their last valid date). RxNorm has no billing concept, so this excludes every RxNorm concept.',
+        ),
+      chapter: z
+        .string()
+        .optional()
+        .describe(
+          `Restrict to a chapter/range bucket (the value from a code's \`chapter\` field). Case-insensitive: surrounding whitespace is trimmed and the value is upper-cased to match how chapters are stored, and \`appliedFilters.chapter\` echoes the upper-cased value that actually ran, cut to its first ${ECHO_MAX_CHARS} characters and "…" past that length. A blank or whitespace-only value carries no filtering intent and is treated as omitted, which the response discloses as \`appliedFilters.chapter: null\`.`,
+        ),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(200)
+        .optional()
+        .describe(
+          "Max codes per page. Defaults to the server's MEDCODE_MAX_RESULTS (50), ceiling 200.",
+        ),
+      cursor: z
+        .string()
+        .optional()
+        .describe(
+          "Opaque continuation token from a previous response's `nextCursor`, to fetch the next page of the same ranked result set. Omit for the first page.",
+        ),
+    })
+    .refine((input) => Boolean(input.query || input.addedSince || input.endedSince), {
+      message: 'Supply query, addedSince or endedSince.',
+    }),
 
   output: z.object({
     codes: z
@@ -86,9 +124,13 @@ export const searchCodesTool = tool('medcode_search_codes', {
               .boolean()
               .nullable()
               .describe(
-                'True when the code is a billable leaf. False for headers/categories, non-billable codes, and HCPCS codes whose last valid date has passed. Null when the system has no billing concept (RxNorm).',
+                'True when the code is a billable leaf. False for headers/categories, non-billable codes, modifiers, future codes and codes past their last valid date. Null when the system has no billing concept (RxNorm).',
               ),
             ...hcpcsCodeDates,
+            matchedTerm: z
+              .string()
+              .optional()
+              .describe('Direct ICD-10-CM inclusion term that matched when the title did not.'),
             header: z.boolean().describe('True when the code is a non-billable category/header.'),
             chapter: z
               .string()
@@ -99,14 +141,24 @@ export const searchCodesTool = tool('medcode_search_codes', {
           })
           .describe('A code matching the search query.'),
       )
-      .describe('Matching codes, ranked by full-text relevance.'),
+      .describe(
+        'Matching codes, ranked by text relevance or sorted by date for a date-only search.',
+      ),
   }),
 
   enrichment: {
-    effectiveQuery: z.string().describe('The query as the server parsed it for matching.'),
+    effectiveQuery: z.string().describe('Trimmed query as supplied, empty for date-only requests.'),
     appliedFilters: z
       .object({
         system: z.string().nullable().describe('System filter applied, or null.'),
+        addedSince: z.iso
+          .date()
+          .optional()
+          .describe('Inclusive lower bound on addedDate, when applied.'),
+        endedSince: z.iso
+          .date()
+          .optional()
+          .describe('Inclusive lower bound on lastValidDate, when applied.'),
         billableOnly: z.boolean().describe('Whether the billable-only filter was applied.'),
         chapter: z
           .string()
@@ -129,7 +181,7 @@ export const searchCodesTool = tool('medcode_search_codes', {
       .string()
       .optional()
       .describe(
-        `Guidance whenever a page returns no codes, naming which cause applies: nothing matched — it echoes the query and suggests how to broaden, or names \`billableOnly\` as the cause when the searched system has no billing concept — or the \`cursor\` starts past the last page of a query that does match. When the query carried more than ${MAX_TERMS} distinct terms, it leads with that limit and says the terms past it were not applied.`,
+        `Guidance on an empty page, including invalid chapter filters, code or NDC queries, RxNorm billing filters and exhausted cursors. Includes expired releases and discloses when terms past the ${MAX_TERMS}-term limit were not applied.`,
       ),
   },
 
@@ -137,8 +189,14 @@ export const searchCodesTool = tool('medcode_search_codes', {
     // structuredContent carries the notice as written; content[] reads it back the same.
     notice: { render: (notice: string) => `> ${literal(notice)}` },
     appliedFilters: {
-      render: (f: { system: string | null; billableOnly: boolean; chapter: string | null }) =>
-        `**Filters:** system=${f.system ?? 'any'}, billableOnly=${f.billableOnly}, chapter=${f.chapter === null ? 'any' : literal(f.chapter)}`,
+      render: (f: {
+        system: string | null;
+        billableOnly: boolean;
+        chapter: string | null;
+        addedSince?: string;
+        endedSince?: string;
+      }) =>
+        `**Filters:** system=${f.system ?? 'any'}, billableOnly=${f.billableOnly}, chapter=${f.chapter === null ? 'any' : literal(f.chapter)}${f.addedSince ? `, addedSince=${f.addedSince}` : ''}${f.endedSince ? `, endedSince=${f.endedSince}` : ''}`,
     },
   },
 
@@ -156,7 +214,14 @@ export const searchCodesTool = tool('medcode_search_codes', {
     // lower-cased chapter matches nothing and zero-hits a valid search in silence.
     const chapter = input.chapter?.trim().toUpperCase() || undefined;
     const svc = getCodeIndexService();
+    const expiry = svc.releaseNotice(input.system ? [input.system] : undefined);
+    const query = input.query?.trim() ?? '';
+    const bounds = {
+      ...(input.addedSince && { addedSince: input.addedSince }),
+      ...(input.endedSince && { endedSince: input.endedSince }),
+    };
     const filters = {
+      ...bounds,
       ...(input.system && { system: input.system }),
       billableOnly: input.billableOnly,
       ...(chapter && { chapter }),
@@ -168,8 +233,9 @@ export const searchCodesTool = tool('medcode_search_codes', {
     });
 
     ctx.enrich({
-      effectiveQuery: input.query.trim(),
+      effectiveQuery: query,
       appliedFilters: {
+        ...bounds,
         system: input.system ?? null,
         billableOnly: input.billableOnly,
         // The whole chapter ran; the echo is bounded like every other caller value.
@@ -181,9 +247,7 @@ export const searchCodesTool = tool('medcode_search_codes', {
     if (hasMore) ctx.enrich({ nextCursor: encodeNextCursor(page) });
 
     // The notice is one field, so the term-limit disclosure leads any other notice.
-    const clamped = unappliedTerms
-      ? `A search applies at most ${MAX_TERMS} distinct terms: the first ${MAX_TERMS} of this query’s ${(MAX_QUERY_TERMS + unappliedTerms).toLocaleString('en-US')} were applied, and the rest were not.`
-      : undefined;
+    const clamped = unappliedTerms ? termLimitNotice(query, unappliedTerms) : undefined;
 
     if (codes.length === 0) {
       // An empty page past the first has two causes the notice must not conflate: a
@@ -195,20 +259,29 @@ export const searchCodesTool = tool('medcode_search_codes', {
       const inSystem = system ? ` in ${system}` : '';
       // billableOnly against a system with no billing concept empties the search by
       // construction — broader terms cannot help, so name the filter as the cause.
-      const empty = pastEnd
-        ? `${quoteValue(input.query.trim())} matches codes${inSystem}, but this page starts past the last result. Re-call without a cursor to start from the first page.`
-        : input.billableOnly && system && !SYSTEM_TRAITS[system].billing
-          ? `${SYSTEM_LABELS[system]} has no billing concept, so billableOnly excludes every ${SYSTEM_LABELS[system]} concept. Drop billableOnly to search ${system}.`
-          : `No codes matched ${quoteValue(input.query.trim())}${inSystem}. Broaden the terms, drop the filters, or try clinical synonyms.`;
-      ctx.enrich.notice(clamped ? `${clamped} ${empty}` : empty);
+      const subject = query ? quoteValue(query) : 'the date filters';
+      let empty: string;
+      if (pastEnd) {
+        empty = `${query ? `${subject} matches` : 'The date filters match'} codes${inSystem}, but this page starts past the last result. Re-call without a cursor to start from the first page.`;
+      } else if (input.billableOnly && system && !SYSTEM_TRAITS[system].billing) {
+        empty = `${SYSTEM_LABELS[system]} has no billing concept, so billableOnly excludes every ${SYSTEM_LABELS[system]} concept. Drop billableOnly to search ${system}.`;
+      } else {
+        const chapterHint = chapter ? svc.chapterGuidance(chapter, system) : undefined;
+        const hint = [chapterHint, codeHint(query)].filter(Boolean).join(' ');
+        const advice = query
+          ? 'Broaden the terms, drop the filters, or try clinical synonyms.'
+          : 'Widen the dates or drop other filters.';
+        empty = `No codes matched ${subject}${inSystem}. ${hint || advice}`;
+      }
+      ctx.enrich.notice([clamped, empty, expiry].filter(Boolean).join(' '));
       ctx.log.info(pastEnd ? 'Search page past the last result' : 'Search returned no matches', {
-        query: echoValue(input.query),
+        query: echoValue(input.query ?? ''),
       });
       return { codes };
     }
-    if (clamped) ctx.enrich.notice(clamped);
+    if (clamped || expiry) ctx.enrich.notice([clamped, expiry].filter(Boolean).join(' '));
 
-    ctx.log.info('Search completed', { query: echoValue(input.query), count: codes.length });
+    ctx.log.info('Search completed', { query: echoValue(input.query ?? ''), count: codes.length });
     return { codes };
   },
 
@@ -218,7 +291,10 @@ export const searchCodesTool = tool('medcode_search_codes', {
       return [{ type: 'text', text: 'No codes on this page.' }];
     }
     const lines: string[] = [`## ${result.codes.length} matching code(s)`, ''];
-    for (const code of result.codes) lines.push(renderCodeLine(code, renderHcpcsDates(code)));
+    for (const code of result.codes) {
+      lines.push(renderCodeLine(code, renderHcpcsDates(code)));
+      if (code.matchedTerm) lines.push(`  - matchedTerm: ${literal(code.matchedTerm)}`);
+    }
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });

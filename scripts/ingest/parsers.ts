@@ -33,6 +33,7 @@ import {
   type RxClassSource,
   type RxClassType,
 } from '@/services/code-index/types.js';
+import { todayYyyymmdd } from '@/services/code-index/validity.js';
 import type {
   CodeInput,
   RxClassClassInput,
@@ -165,9 +166,8 @@ export function parseIcd10pcsAxes(xml: string): PcsAxisInput[] {
  * verified against the CMS record-layout doc shipped in each quarterly ZIP
  * (`HCPC<yr>_recordlayout.txt`):
  *  - pos 1-5    HCPCS code (a 5-char code row). The modifier rows carry a 2-char
- *               modifier at pos 4-5 with pos 1-3 blank; they trim to a sub-5-char
- *               value and are filtered out (modifiers aren't lookup codes — the
- *               design scopes HCPCS Level II codes, not modifiers).
+ *               modifier at pos 4-5 with pos 1-3 blank. RECID 7 starts a
+ *               modifier and RECID 8 continues its long description.
  *  - pos 6-10   sequence number, pos 11 record id (3 = primary row, 4 = a
  *               long-description continuation row).
  *  - pos 12-91  long description, pos 92-119 short description.
@@ -183,9 +183,8 @@ export function parseIcd10pcsAxes(xml: string): PcsAxisInput[] {
  * the long description to its first 80-char chunk.
  *
  * Terminated codes remain in the file with a termination date; the row carries it
- * so `medcode_check_code` can report `terminated`. A code is billable when its
- * termination date is blank or on or after `asOf` — CMS defines it as the last
- * date the code may be used (record layout field 29).
+ * so `medcode_check_code` can report `terminated`. The start and last valid
+ * dates are inclusive. Modifiers cannot be billed independently.
  */
 export function parseHcpcsAnweb(text: string, asOf = todayYyyymmdd()): CodeInput[] {
   /** Accumulator per code: primary-row fields + ordered long-desc chunks. */
@@ -205,12 +204,11 @@ export function parseHcpcsAnweb(text: string, asOf = todayYyyymmdd()): CodeInput
     // column) parses the same as a padded one (the January layout's 320 chars).
     if (line.length < 11) continue;
     const code = field(line, 1, 5).replace(/\s+/g, '');
-    // Real Level II codes are 5 chars at pos 1-5. Modifier rows (2-char value at
-    // pos 4-5, blank pos 1-3) trim short — skip them.
-    if (code.length !== 5) continue;
-
     const seq = field(line, 6, 10);
     const recId = field(line, 11, 11);
+    const modifier = recId === '7' || recId === '8';
+    if (modifier ? !/^ {3}[A-Z0-9]{2}$/.test(line.slice(0, 5)) : code.length !== 5) continue;
+    if (recId === '8' && !byCode.has(code)) continue;
     const longChunk = field(line, 12, 91);
 
     let acc = byCode.get(code);
@@ -222,7 +220,7 @@ export function parseHcpcsAnweb(text: string, asOf = todayYyyymmdd()): CodeInput
     // Short description and dates come from the primary row (RECID 3); a code's
     // first-seen row is its primary, but guard on RECID so a stray ordering never
     // lets a blank continuation row clobber real values.
-    if (recId === '3' || !acc.shortDesc) {
+    if (recId === '3' || recId === '7' || !acc.shortDesc) {
       const shortDesc = field(line, 92, 119);
       if (shortDesc) acc.shortDesc = shortDesc;
       const effective = digits(field(line, 269, 276));
@@ -241,18 +239,20 @@ export function parseHcpcsAnweb(text: string, asOf = todayYyyymmdd()): CodeInput
       .trim();
     // The termination date is the last date the code may be used, so it is still
     // billable on that day.
-    const active = !acc.terminated || acc.terminated >= asOf;
+    const modifier = code.length === 2;
+    const active =
+      (!acc.effective || acc.effective <= asOf) && (!acc.terminated || acc.terminated >= asOf);
     rows.push({
       system: 'HCPCS',
       code,
       shortDesc: acc.shortDesc || null,
       longDesc: longDesc || acc.shortDesc || null,
-      billable: active,
+      billable: !modifier && active,
       header: false,
-      chapter: code.charAt(0),
+      chapter: modifier ? 'MODIFIER' : code.charAt(0),
       effective: acc.effective || null,
       terminated: acc.terminated || null,
-      parent: hcpcsParent(code),
+      parent: modifier ? 'MODIFIER' : hcpcsParent(code),
     });
   }
   return rows;
@@ -266,18 +266,17 @@ export interface HcpcsRelease {
 }
 
 const HCPCS_QUARTERS = {
-  JAN: { month: '01', name: 'January' },
-  APR: { month: '04', name: 'April' },
-  JUL: { month: '07', name: 'July' },
-  OCT: { month: '10', name: 'October' },
+  JAN: { month: '01', name: 'January', end: '03-31' },
+  APR: { month: '04', name: 'April', end: '06-30' },
+  JUL: { month: '07', name: 'July', end: '09-30' },
+  OCT: { month: '10', name: 'October', end: '12-31' },
 } as const;
 
 /**
  * Read the release from a CMS quarterly HCPCS file name
  * (`HCPC2026_OCT_ANWEB_09232026.txt` → `HCPCS 2026 October`, effective
  * 2026-10-01 – 2026-12-31). The file itself carries no release label; CMS names
- * each quarterly file by year and quarter, and a quarter's file stays current
- * until the next one posts, so the end is the year end. Throws on a name without
+ * each quarterly file by year and quarter. Throws on a name without
  * both, rather than guessing a release.
  */
 export function hcpcsRelease(fileName: string): HcpcsRelease {
@@ -289,11 +288,11 @@ export function hcpcsRelease(fileName: string): HcpcsRelease {
     );
   }
   const year = m[1];
-  const { month, name } = HCPCS_QUARTERS[quarter as keyof typeof HCPCS_QUARTERS];
+  const { month, name, end } = HCPCS_QUARTERS[quarter as keyof typeof HCPCS_QUARTERS];
   return {
     releaseId: `HCPCS ${year} ${name}`,
     effectiveStart: `${year}-${month}-01`,
-    effectiveEnd: `${year}-12-31`,
+    effectiveEnd: `${year}-${end}`,
   };
 }
 
@@ -312,7 +311,7 @@ export function hcpcsRelease(fileName: string): HcpcsRelease {
 export function hcpcsSectionRows(presentLetters: Iterable<string>): CodeInput[] {
   const letters = [...new Set(presentLetters)].sort();
   return letters.map((letter) => {
-    const label = hcpcsBucketLabel(letter);
+    const label = letter === 'MODIFIER' ? 'HCPCS Level II modifiers' : hcpcsBucketLabel(letter);
     return {
       system: 'HCPCS',
       code: letter,
@@ -604,10 +603,4 @@ export function parseRxClass(input: RxClassParseInput): RxClassParseResult {
 /** Keep only digits (date columns may carry stray spaces). */
 function digits(s: string): string {
   return s.replace(/[^0-9]/g, '');
-}
-
-/** Today as YYYYMMDD, for the HCPCS active/terminated cutoff. */
-function todayYyyymmdd(): string {
-  const d = new Date();
-  return `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, '0')}${String(d.getUTCDate()).padStart(2, '0')}`;
 }

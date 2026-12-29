@@ -108,6 +108,7 @@ describe('DbWriter', () => {
         long_desc: 'Type 2 diabetes mellitus without complications (long)',
         billable: 1,
         header: 0,
+        header_from: null,
         chapter: 'E',
         parent: 'E11',
         effective: null,

@@ -242,8 +242,8 @@ describe('hierarchy derivations that stay as they are', () => {
     }
   });
 
-  it('keeps every ICD-10-PCS browse node on the section-only axes result', async () => {
-    for (const node of ['0', '0D', '0DT', '0DTJ', '0DTJ4ZZ']) {
+  it('keeps sections readable on legacy indexes and complete codes terminal', async () => {
+    for (const node of ['0', '0DTJ4ZZ']) {
       const out = await run(browseHierarchyTool, { system: 'ICD10PCS', node });
       expect(out.isError).toBe(false);
       expect(out.structured).toMatchObject({ kind: 'axes', codes: [], axes: [] });
@@ -293,18 +293,39 @@ describe('ICD-10-PCS table rows and their complete codes', () => {
     const sections = await run(browseHierarchyTool, { system: 'ICD10PCS' });
     expect((sections.structured.axes as { value: string }[]).map((a) => a.value)).toContain('0');
 
-    // A section is not a code, so the walk enters at a table row: browse names the
-    // hop, and map_codes takes it, one code per page through the emitted cursors.
+    // The legacy fixture has sections but no position-2 labels.
     const section = await run(browseHierarchyTool, { system: 'ICD10PCS', node: '0' });
-    const table = await run(browseHierarchyTool, { system: 'ICD10PCS', node: '0DT' });
-    for (const out of [section, table]) {
-      for (const surface of [out.structured.notice as string, out.text]) {
-        expect(surface).toContain('medcode_map_codes');
-        expect(surface).toMatch(/direction children/);
-        expect(surface).not.toMatch(/axis breakdown/);
-      }
+    for (const surface of [section.structured.notice as string, section.text]) {
+      expect(surface).toContain('medcode_map_codes');
+      expect(surface).toMatch(/direction children/);
+      expect(surface).not.toMatch(/axis breakdown/);
+      expect(surface).toContain('position-2 labels');
     }
-    expect(table.structured.notice).toContain('"0DT" is an ICD-10-PCS table row');
+    const tables = await run(browseHierarchyTool, { system: 'ICD10PCS', node: '0D' });
+    expect(tables.structured.codes).toMatchObject([{ code: '0DT', header: true }]);
+    expect(tables.text).toContain('0DT');
+    for (const node of ['0DT', '0DTJ', '0dt.j4z']) {
+      const expected = node.startsWith('0dt') ? TABLE_0DT.slice(1) : TABLE_0DT;
+      for (const [i, code] of expected.entries()) {
+        const page = await run(browseHierarchyTool, {
+          system: 'ICD10PCS',
+          node,
+          limit: 1,
+          cursor: cursorAt(i, 1),
+        });
+        expect(page.structured.codes).toMatchObject([{ code }]);
+        expect(page.text).toContain(code);
+        expect(page.structured.truncated).toBe(i + 1 < expected.length);
+      }
+      const past = await run(browseHierarchyTool, {
+        system: 'ICD10PCS',
+        node,
+        cursor: cursorAt(expected.length, 1),
+      });
+      expect(past.structured.codes).toEqual([]);
+      expect(past.structured.notice).toContain('past the last');
+      expect(past.text).toContain('past the last');
+    }
 
     const pages = await walkChildren('0DT', 'ICD10PCS', 1);
     expect(pages.map((p) => p.values)).toEqual(TABLE_0DT.map((code) => [code]));
@@ -394,13 +415,9 @@ describe('ICD-10-PCS table rows and their complete codes', () => {
   });
 
   it('tells a partial node where a table row comes from, and the search reaches one', async () => {
-    // A section, body system, or 4–6-character partial holds no table row to pass on,
-    // so the notice must say how to find one, not only what to do with one.
-    for (const node of ['0', '0D', '0DTJ']) {
-      const out = await run(browseHierarchyTool, { system: 'ICD10PCS', node });
-      for (const surface of [out.structured.notice as string, out.text]) {
-        expect(surface, node).toContain('find one by description with medcode_search_codes');
-      }
+    const out = await run(browseHierarchyTool, { system: 'ICD10PCS', node: '0' });
+    for (const surface of [out.structured.notice as string, out.text]) {
+      expect(surface).toContain('find one by description with medcode_search_codes');
     }
     const found = await run(searchCodesTool, {
       query: 'Gastrointestinal System, Resection',
@@ -424,6 +441,14 @@ describe('ICD-10-PCS table rows and their complete codes', () => {
 
 // https://github.com/cyanheads/medical-codes-mcp-server/issues/72
 describe('ICD-10-CM levels padded with the placeholder X', () => {
+  it('distinguishes unavailable instructions from a code with no notes on a legacy index', async () => {
+    const out = await run(getCodeTool, { codes: ['E11.9'], includeNotes: true });
+    expect(out.structured.found).toEqual([
+      expect.not.objectContaining({ notes: expect.anything() }),
+    ]);
+    expect(out.structured.notice).toContain('tabular notes');
+    expect(out.text).toContain('tabular notes');
+  });
   it('walks category → … → a code below a padding level that is not a code, and back', async () => {
     const chain = ['S82', 'S82.6', 'S82.66'];
     for (let i = 0; i < chain.length - 1; i++) {

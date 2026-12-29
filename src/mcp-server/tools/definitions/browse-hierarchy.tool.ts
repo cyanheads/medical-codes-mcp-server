@@ -1,15 +1,8 @@
 /**
  * @fileoverview medcode_browse_hierarchy — walk a code system's hierarchy
  * without a search term. Returns the children of a node, or the top-level
- * entries when no node is given. ICD-10-CM/HCPCS browse the prefix hierarchy
- * (chapter → category → code); ICD-10-PCS exposes only its top-level Section
- * axis (position 1) — positions 2–7 are context-dependent on the preceding axis
- * path and are not enumerable from a flat partial code, so a PCS node that really
- * does prefix a bundled code returns no axes plus a notice, which sends a
- * three-character table row to `medcode_map_codes` children for its complete
- * codes. One that does not —
- * an out-of-alphabet character, or a combination no code begins with — is
- * `unknown_node`, never a silent empty traversal.
+ * entries when no node is given. CM chapter and block ranges and PCS first
+ * and second axes are browse nodes only. Later PCS prefixes list real codes.
  * @module mcp-server/tools/definitions/browse-hierarchy.tool
  */
 
@@ -25,15 +18,11 @@ import {
   isOverlong,
   overlongMessage,
 } from '@/services/code-index/echo.js';
-import {
-  ICD10PCS_CODE_LENGTH,
-  ICD10PCS_TABLE_ROW_LENGTH,
-  storageCode,
-} from '@/services/code-index/schema.js';
+import { ICD10PCS_CODE_LENGTH, storageCode } from '@/services/code-index/schema.js';
 import { SYSTEM_IDS } from '@/services/code-index/types.js';
 import { encodeNextCursor, resolvePage } from './_pagination.js';
-import { literal, renderCodeLine, tableRow } from './_render.js';
-import { nonBlankString } from './_schema.js';
+import { literal, renderCodeLine, renderHcpcsDates, tableRow } from './_render.js';
+import { hcpcsCodeDates, nonBlankString } from './_schema.js';
 
 const SOURCE_URL =
   'https://github.com/cyanheads/medical-codes-mcp-server/blob/main/src/mcp-server/tools/definitions/browse-hierarchy.tool.ts';
@@ -41,19 +30,31 @@ const SOURCE_URL =
 const CodeNodeSchema = z
   .object({
     system: z.string().describe('The system the node belongs to.'),
-    code: z.string().describe('The child code in display form.'),
+    ...hcpcsCodeDates,
+    code: z.string().describe('Child code or ICD-10-CM range. Pass it back as node to continue.'),
+    range: z
+      .enum(['chapter', 'block'])
+      .optional()
+      .describe(
+        'Present only for an ICD-10-CM chapter or block. These browse-only ranges cannot be decoded as codes.',
+      ),
     description: z.string().nullable().describe('Official long description, or null.'),
     shortDescription: z.string().nullable().describe('Official short description, or null.'),
     billable: z
       .boolean()
       .nullable()
       .describe(
-        'True when the code is a billable leaf. False for headers/categories, non-billable codes, and HCPCS codes whose last valid date has passed. Null when the system has no billing concept.',
+        'True when the code is a billable leaf. False for headers/categories, non-billable codes, modifiers, future codes and codes past their last valid date. Null when the system has no billing concept.',
       ),
     header: z.boolean().describe('True when the code is a non-billable category/header.'),
-    chapter: z.string().nullable().describe('Chapter/range bucket, or null.'),
+    chapter: z
+      .string()
+      .nullable()
+      .describe(
+        'First letter for ICD-10-CM codes, section for ICD-10-PCS, HCPCS range bucket, or null.',
+      ),
   })
-  .describe('A child code in a prefix hierarchy (ICD-10-CM/HCPCS).');
+  .describe('A child code or browse-only ICD-10-CM range.');
 
 const AxisNodeSchema = z
   .object({
@@ -66,7 +67,7 @@ const AxisNodeSchema = z
 export const browseHierarchyTool = tool('medcode_browse_hierarchy', {
   title: 'Browse Code Hierarchy',
   description:
-    "Walk a US medical code system's hierarchy for discovery without a search term. With no `node`, returns the top-level entries (ICD-10-CM categories, HCPCS range buckets, or ICD-10-PCS first-axis values). With a `node`, returns its immediate children. ICD-10-CM and HCPCS use a prefix hierarchy (a shorter code is the parent of a longer one); ICD-10-PCS is axis-based — each of its 7 characters is an independent axis (section, body system, root operation, body part, approach, device, qualifier), but only the top-level Section axis is browsable (omit `node`): positions 2–7 are context-dependent on the preceding axis path and are not enumerable from a flat partial code, so list the complete codes in a three-character ICD-10-PCS table row with medcode_map_codes (direction children) instead. Lets an agent orient in an unfamiliar system or enumerate a category's specific codes. A large child set paginates: when the response carries a `nextCursor`, pass it back as `cursor` to fetch the next page.",
+    'Walk ICD-10-CM chapters, blocks, categories and codes, HCPCS range buckets and codes, or ICD-10-PCS sections, second axes, tables and complete codes. Omit node at the top level. For ICD-10-PCS, append each returned axis value to the current prefix (0 → 0D), then pass a table row (0DT) or longer prefix for matching complete codes. Pass nextCursor as cursor for the next page.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   sourceUrl: SOURCE_URL,
 
@@ -75,13 +76,11 @@ export const browseHierarchyTool = tool('medcode_browse_hierarchy', {
     node: z
       .union([
         z.literal(''),
-        nonBlankString('node').describe(
-          'A code whose children to list (ICD-10-CM/HCPCS). ICD-10-PCS supports only top-level Section browsing — a partial PCS code does not expand to next-position axis values.',
-        ),
+        nonBlankString('node').describe('Code, ICD-10-CM range or ICD-10-PCS prefix to expand.'),
       ])
       .optional()
       .describe(
-        `A node to expand — or omit / pass an empty string for the top level. For ICD-10-CM/HCPCS, a code whose children to list; ICD-10-PCS supports only top-level Section browsing. Must not be blank or whitespace-only when provided. A node longer than ${ECHO_MAX_CHARS} characters once trimmed is longer than any bundled code, so it is not looked up and fails with unknown_node (RxNorm, which has no hierarchy, answers empty for any node); a miss or notice echoes at most its first ${ECHO_MAX_CHARS} trimmed characters and "…", with its length.`,
+        `A node to expand — or omit / pass an empty string for the top level. Pass a code, an ICD-10-CM chapter or block range, or an ICD-10-PCS prefix. Must not be blank or whitespace-only when provided. A node longer than ${ECHO_MAX_CHARS} characters once trimmed is longer than any bundled code, so it is not looked up and fails with unknown_node (RxNorm, which has no hierarchy, answers empty for any node); a miss or notice echoes at most its first ${ECHO_MAX_CHARS} trimmed characters and "…", with its length.`,
       ),
     limit: z
       .number()
@@ -102,15 +101,15 @@ export const browseHierarchyTool = tool('medcode_browse_hierarchy', {
     kind: z
       .enum(['codes', 'axes'])
       .describe(
-        '"codes" for prefix-hierarchy children (ICD-10-CM/HCPCS); "axes" for ICD-10-PCS axis values.',
+        '"codes" for codes and ICD-10-CM ranges, "axes" for ICD-10-PCS sections and second-axis values.',
       ),
     codes: z
       .array(CodeNodeSchema)
-      .describe('Child codes under the requested node or top level. Empty when kind is "axes".'),
+      .describe('Child codes or ICD-10-CM ranges. Empty when kind is "axes".'),
     axes: z
       .array(AxisNodeSchema)
       .describe(
-        'The top-level ICD-10-PCS Section axis values (only the Section axis is enumerable). Empty when kind is "codes".',
+        'ICD-10-PCS sections or position-2 labels within a section. Empty when kind is "codes".',
       ),
   }),
 
@@ -127,9 +126,7 @@ export const browseHierarchyTool = tool('medcode_browse_hierarchy', {
     notice: z
       .string()
       .optional()
-      .describe(
-        'Guidance when a node has no children/axes — suggests the top level or a valid node.',
-      ),
+      .describe('Guidance for empty pages, expired releases or indexes missing tabular data.'),
   },
 
   enrichmentTrailer: {
@@ -148,12 +145,14 @@ export const browseHierarchyTool = tool('medcode_browse_hierarchy', {
 
   handler(input, ctx) {
     const page = resolvePage(input.cursor, input.limit);
+    const svc = getCodeIndexService();
+    const expiry = svc.releaseNotice([input.system]);
+    const withExpiry = (message: string) => [message, expiry].filter(Boolean).join(' ');
     // A node longer than any code once trimmed names no node: a miss without a
     // lookup. RxNorm keeps its empty answer, since it has no hierarchy to look in.
     if (input.node && input.system !== 'RXNORM' && isOverlong(input.node)) {
-      throw ctx.fail('unknown_node', overlongMessage(input.node));
+      throw ctx.fail('unknown_node', withExpiry(overlongMessage(input.node)));
     }
-    const svc = getCodeIndexService();
     const result = svc.browse(input.system, input.node, page);
     // The node as the messages, notices, and log records below echo it. Only under
     // RxNorm, whose notice does not name it, can a node past the bound get here.
@@ -162,52 +161,70 @@ export const browseHierarchyTool = tool('medcode_browse_hierarchy', {
     if (result.kind === 'unknown_node') {
       throw ctx.fail(
         'unknown_node',
-        withVCodeGuidance(
-          result.reason ?? `Node "${node}" does not exist in ${input.system}.`,
-          input.node ?? '',
+        withExpiry(
+          withVCodeGuidance(
+            result.reason ?? `Node "${node}" does not exist in ${input.system}.`,
+            input.node ?? '',
+          ),
         ),
       );
     }
 
+    const empty = result.kind === 'axes' ? !result.axes.length : !result.codes.length;
+    if (empty && page.offset > 0) {
+      const first = svc.browse(input.system, input.node, { offset: 0, limit: 1 });
+      if (
+        (first.kind === 'axes' && first.axes.length) ||
+        (first.kind === 'codes' && first.codes.length)
+      ) {
+        ctx.enrich({ shown: 0, truncated: false, cap: page.limit });
+        ctx.enrich.notice(
+          withExpiry('This page starts past the last result. Omit cursor to start again.'),
+        );
+        return { kind: result.kind, codes: [], axes: [] };
+      }
+    }
     if (result.kind === 'axes') {
       ctx.enrich({ truncated: result.hasMore, shown: result.axes.length, cap: page.limit });
       if (result.hasMore) ctx.enrich({ nextCursor: encodeNextCursor(page) });
       if (result.axes.length === 0) {
-        // A complete 7-char code and a partial code both land here with empty axes;
-        // word the notice for each. (browsePcs already returned unknown_node for a
-        // node absent from the index, so a complete node reaching here exists, and
-        // a 3-character one prefixes a code, so it is that code's table row.)
         const partial = input.node ? storageCode(input.node) : '';
-        const tableRow =
-          partial.length === ICD10PCS_TABLE_ROW_LENGTH
-            ? `"${node}" is an ICD-10-PCS table row: list the complete codes in it with medcode_map_codes (direction children, system ICD10PCS).`
-            : 'A three-character table row lists its complete codes through medcode_map_codes (direction children, system ICD10PCS) — find one by description with medcode_search_codes — and medcode_get_code decodes a complete code to its title.';
         ctx.enrich.notice(
-          !input.node
-            ? `No ICD-10-PCS sections are bundled in this release.`
-            : partial.length >= ICD10PCS_CODE_LENGTH
-              ? `"${node}" is a complete 7-character ICD-10-PCS code — it exists, but its 7 axes (section, body system, root operation, body part, approach, device, qualifier) are fully specified, so there is nothing deeper to browse. Decode it with medcode_get_code for its title, or map its parents with medcode_map_codes for the table row it belongs to; omit node to list the 17 sections.`
-              : `ICD-10-PCS axis values for positions 2–7 are context-dependent (their meaning varies by the section, body system, and operation that precede them), so they are not enumerable from a flat partial code. ${tableRow} Omit node to list the 17 sections.`,
+          withExpiry(
+            !input.node
+              ? `No ICD-10-PCS sections are bundled in this release.`
+              : partial.length >= ICD10PCS_CODE_LENGTH
+                ? `"${node}" is a complete 7-character ICD-10-PCS code — it exists, but its 7 axes (section, body system, root operation, body part, approach, device, qualifier) are fully specified, so there is nothing deeper to browse. Decode it with medcode_get_code for its title, or map its parents with medcode_map_codes for the table row it belongs to; omit node to list the 17 sections.`
+                : 'This index lacks ICD-10-PCS position-2 labels. Browse a known two-character prefix for tables or find one by description with medcode_search_codes. Browse the table or use medcode_map_codes (direction children, system ICD10PCS) for complete codes.',
+          ),
         );
-      }
+      } else if (expiry) ctx.enrich.notice(expiry);
       ctx.log.info('Browsed PCS axes', { node, count: result.axes.length });
       return { kind: 'axes' as const, codes: [], axes: result.axes };
     }
 
     ctx.enrich({ truncated: result.hasMore, shown: result.codes.length, cap: page.limit });
     if (result.hasMore) ctx.enrich({ nextCursor: encodeNextCursor(page) });
-    if (result.codes.length === 0) {
+    if (result.legacy) {
       ctx.enrich.notice(
-        input.system === 'RXNORM' && !svc.hasRxNorm()
-          ? 'RxNorm is not present in this build of the index — its drug crosswalks (RXCUI, NDC, ingredients, brands) need the RxNorm tables.'
-          : input.system === 'RXNORM'
-            ? 'RxNorm is a flat drug vocabulary with no prefix hierarchy to browse — find a drug with medcode_search_codes (by name) or medcode_get_code (by RXCUI/NDC), then crosswalk with medcode_map_codes.'
-            : input.node
-              ? `No children under "${node}" in ${input.system} — it may be a leaf code. ` +
-                'Omit node to list the top level, or browse a parent category.'
-              : `${input.system} has no top-level entries to browse in this release.`,
+        withExpiry(
+          'This index lacks ICD-10-CM chapter and block ranges. The top level lists categories.',
+        ),
       );
-    }
+    } else if (result.codes.length === 0) {
+      ctx.enrich.notice(
+        withExpiry(
+          input.system === 'RXNORM' && !svc.hasRxNorm()
+            ? 'RxNorm is not present in this build of the index — its drug crosswalks (RXCUI, NDC, ingredients, brands) need the RxNorm tables.'
+            : input.system === 'RXNORM'
+              ? 'RxNorm is a flat drug vocabulary with no prefix hierarchy to browse — find a drug with medcode_search_codes (by name) or medcode_get_code (by RXCUI/NDC), then crosswalk with medcode_map_codes.'
+              : input.node
+                ? `No children under "${node}" in ${input.system} — it may be a leaf code. ` +
+                  'Omit node to list the top level, or browse a parent category.'
+                : `${input.system} has no top-level entries to browse in this release.`,
+        ),
+      );
+    } else if (expiry) ctx.enrich.notice(expiry);
     ctx.log.info('Browsed hierarchy', { node, count: result.codes.length });
     return { kind: 'codes' as const, codes: result.codes, axes: [] };
   },
@@ -219,8 +236,13 @@ export const browseHierarchyTool = tool('medcode_browse_hierarchy', {
   format: (result) => {
     const lines = [`## Browse result (${result.kind})`, ''];
     if (result.codes.length > 0 || result.kind === 'codes') {
-      lines.push(`### ${result.codes.length} child code(s)`);
-      for (const c of result.codes) lines.push(renderCodeLine(c));
+      lines.push(
+        `### ${result.codes.length} ${result.codes.some((c) => c.range) ? 'browse entries' : 'child code(s)'}`,
+      );
+      for (const c of result.codes) {
+        const line = renderCodeLine(c, renderHcpcsDates(c));
+        lines.push(c.range ? `${line} · ${c.range} range (browse only)` : line);
+      }
     }
     if (result.axes.length > 0 || result.kind === 'axes') {
       lines.push(

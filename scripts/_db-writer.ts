@@ -21,6 +21,7 @@ export interface CodeInput {
   code: string;
   effective: string | null;
   header: boolean;
+  headerFrom?: string;
   longDesc: string | null;
   parent: string | null;
   shortDesc: string | null;
@@ -85,7 +86,11 @@ export class DbWriter {
   private readonly insertClassSource;
   private readonly counts = new Map<SystemId, number>();
 
-  constructor(private readonly db: Database) {
+  /** Build-only layers share this transaction and the same SQLite connection. */
+  readonly db: Database;
+
+  constructor(db: Database) {
+    this.db = db;
     // No WAL: the output is a read-only single-file artifact that ships in the
     // package/image. WAL would leave -shm/-wal sidecars that don't get bundled.
     db.run('PRAGMA journal_mode = MEMORY');
@@ -140,6 +145,7 @@ export class DbWriter {
       row.parent,
       row.effective,
       row.terminated,
+      row.headerFrom ?? null,
     );
     this.insertFts.run(row.system, row.code, row.shortDesc, row.longDesc);
     this.counts.set(row.system, (this.counts.get(row.system) ?? 0) + 1);

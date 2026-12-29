@@ -84,6 +84,35 @@ beforeAll(async () => {
 });
 
 describe('identifier parser fuzz', () => {
+  it('normalizes one printed label and each dash before checking exact segment widths', () => {
+    for (const dash of '-‐‑‒–—―−') {
+      for (const label of ['NDC', 'ndc: ', 'NdC : ', 'NDC# ', 'ndc #', '']) {
+        for (const [display, key] of [
+          ['0904-5161-60', '00904516160'],
+          ['11111-111-22', '11111011122'],
+          ['11111-2222-3', '11111222203'],
+          ['11111-2222-33', '11111222233'],
+        ] as const) {
+          const raw = label + display.replaceAll('-', dash);
+          expect(ndcCandidates(raw)).toEqual({ candidates: [key], unambiguous: true });
+        }
+      }
+    }
+    expect(ndcCandidates(`NDC${' '.repeat(50)}11111222233`).candidates).toEqual(['11111222233']);
+    expect(ndcCandidates(`NDC${' '.repeat(51)}11111222233`).candidates).toEqual([]);
+    for (const raw of [
+      'NDC 00-7773-10502',
+      'NDC NDC 11111-2222-33',
+      'NDC## 11111-2222-33',
+      '# 11111-2222-33',
+      'NDC:11111 2222 33',
+      'NDC:11111.2222.33',
+      'NDC:11111--2222-33',
+      'RX 11111-2222-33',
+    ]) {
+      expect(ndcCandidates(raw).candidates).toEqual([]);
+    }
+  });
   it('keeps every derived NDC candidate unique, numeric, and exactly 11 digits', () => {
     for (const raw of [...MALFORMED_IDENTIFIERS, ...SEARCH_CORPUS]) {
       const parsed = ndcCandidates(raw);
@@ -288,13 +317,15 @@ describe('index query fuzz', () => {
       '11111222233',
       ' 0904-5161-60 ',
       '0904516160',
+      'NDC 11111-2222-33',
+      'ndc:11111—2222−33',
       '11-1112-22233',
       '11111-222233',
       '11111-2222-3-3',
       '11111 2222 33',
       '11111.2222.33',
       '11111*2222*33',
-      'NDC 11111-2222-33',
+      'NDC NDC 11111-2222-33',
       '11111--2222-33',
       '11111/2222/33',
     ];
@@ -328,6 +359,8 @@ describe('index query fuzz', () => {
       ['A00', 'children'],
       ['E11', 'children'],
       ['198440', 'rxcui_to_classes'],
+      ['161', 'rxcui_to_products'],
+      ['drug', 'name_to_classes'],
       ['N0000008836', 'class_to_rxcuis'],
     ] as const;
 
@@ -575,6 +608,9 @@ describe('caller-value echo bound', () => {
     ...[
       'parents',
       'children',
+      'billable_descendants',
+      'rxcui_to_products',
+      'name_to_classes',
       'name_to_rxcui',
       'ndc_to_rxcui',
       'rxcui_to_ndc',

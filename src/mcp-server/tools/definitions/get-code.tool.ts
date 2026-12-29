@@ -17,16 +17,13 @@ import {
   getCodeIndexService,
   heldElsewhere,
   ICD9CM_NOTE,
-  noMatch,
+  NDC_COVERAGE,
   PCS_SECTION_GUIDANCE,
   unmappedNdcMessage,
   V_CODE_NOTE,
 } from '@/services/code-index/code-index-service.js';
-import {
-  isBareInteger,
-  isIcd9cmForm,
-  isPossibleIcd9cmVCode,
-} from '@/services/code-index/detect.js';
+import { noMatch } from '@/services/code-index/code-miss.js';
+import { isIcd9cmForm, isPossibleIcd9cmVCode } from '@/services/code-index/detect.js';
 import {
   ECHO_MAX_CHARS,
   echoValue,
@@ -34,6 +31,7 @@ import {
   overlongReason,
   quoteValue,
 } from '@/services/code-index/echo.js';
+import { CM_NOTE_TYPES } from '@/services/code-index/tabular.js';
 import {
   type CodeRow,
   SYSTEM_IDS,
@@ -56,7 +54,7 @@ const DecodedCodeSchema = z
     system: z
       .string()
       .describe(
-        'The system that answered: "ICD10CM", "ICD10PCS", "HCPCS", or "RXNORM". Pass it as `system` to medcode_check_code, or to medcode_map_codes on a parents/children walk; the map_codes drug directions accept only "RXNORM", which they need no `system` to reach.',
+        'System that answered. Pass it as system to medcode_check_code or to walk the same hierarchy with medcode_map_codes.',
       ),
     code: z
       .string()
@@ -77,7 +75,7 @@ const DecodedCodeSchema = z
       .boolean()
       .nullable()
       .describe(
-        'True when the code is a billable leaf. False for headers/categories, non-billable codes, and HCPCS codes whose last valid date has passed. Null when the system has no billing concept (RxNorm).',
+        'True when the code is a billable leaf. False for headers/categories, non-billable codes, modifiers, future codes and codes past their last valid date. Null when the system has no billing concept (RxNorm).',
       ),
     header: z
       .boolean()
@@ -88,13 +86,35 @@ const DecodedCodeSchema = z
       .string()
       .nullable()
       .describe(
-        'Chapter/range bucket the code belongs to, or null when not applicable. For RxNorm, the concept term type (IN, PIN, MIN, BN, SCD, SBD, GPCK, BPCK).',
+        'First letter for ICD-10-CM, section for ICD-10-PCS, HCPCS range bucket, or RxNorm concept term type. Null when not applicable.',
       ),
   })
   .describe('A decoded code with its official descriptions and derived flags.');
 
 /** A found code, optionally carrying its hierarchy when includeHierarchy is set. */
 const FoundCodeSchema = DecodedCodeSchema.extend({
+  notes: z
+    .array(
+      z
+        .object({
+          type: z.enum(CM_NOTE_TYPES).describe('Tabular instruction or inclusion term type.'),
+          text: z
+            .string()
+            .describe(
+              'Published wording, including the extension letter for seventh-character definitions.',
+            ),
+          from: z
+            .string()
+            .describe(
+              'Printed code, chapter or block range. A single-category block carries the prefix "block ".',
+            ),
+        })
+        .describe('One instruction or term with its published source.'),
+    )
+    .optional()
+    .describe(
+      'ICD-10-CM tabular instructions when includeNotes is true and the index supplies them. Includes ancestor instructions, with inclusion terms only for the requested code.',
+    ),
   parent: z
     .string()
     .nullable()
@@ -112,7 +132,7 @@ const FoundCodeSchema = DecodedCodeSchema.extend({
     .boolean()
     .optional()
     .describe(
-      'True when the code has more immediate children than `children` carries — the list was capped at the server cap (present only when includeHierarchy is true). Retrieve the full child list with medcode_map_codes (children) for this code, passing its `system`, or medcode_browse_hierarchy outside ICD-10-PCS.',
+      'True when the code has more immediate children than `children` carries (present only when includeHierarchy is true). Retrieve all pages with medcode_map_codes (children) or medcode_browse_hierarchy, passing the code and its system.',
     ),
   source: z
     .string()
@@ -139,7 +159,13 @@ const NotFoundCodeSchema = z
     reason: z
       .string()
       .describe(
-        `Why it could not be resolved (absent from every bundled system — for a bare integer, with a note that CPT / HCPCS Level I codes are out of scope, and for a value in ICD-9-CM form such as "250.00", "00.1", or "E880.9", or a possible ICD-9-CM V code, with a note that ICD-9-CM is not bundled — absent from the explicit \`system\` while another bundled system holds it, which is named, an ICD-10-PCS section value looked up as a code under system ICD10PCS, which is named as that section, a well-formed NDC nothing maps to, hyphenated or as bare 10/11 digits, an NDC looked up under an explicit \`system\` that skips the NDC decode, ambiguous across systems, or longer than any bundled code — over ${ECHO_MAX_CHARS} characters once trimmed — and so not looked up, a reason naming neither the value nor its length).`,
+        'Reason for each unresolved input, including recorded retirement, incomplete prefixes, explicit-system conflicts, ambiguous systems, possible CPT or CDT, ICD-9-CM spellings or possible V codes, PCS sections, unmapped or forced-system NDCs and overlong identifiers.',
+      ),
+    replacedBy: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Direct historical replacements in code order, including unavailable targets. Verify current status before use.',
       ),
     candidateSystems: z
       .array(z.string())
@@ -157,6 +183,11 @@ type NotFoundCode = z.infer<typeof NotFoundCodeSchema>;
 function renderFound(c: FoundCode): string {
   const lines = renderCodeBlock(c);
   lines.push(renderHcpcsDates(c));
+  if (c.notes) {
+    lines.push(`**Tabular notes (${c.notes.length}):**`);
+    for (const note of c.notes)
+      lines.push(`- ${note.type} (from ${literal(note.from)}): ${literal(note.text)}`);
+  }
   if (c.source) lines.push(`**Resolved via:** ${c.source}`);
   // A text-only client has no structuredContent to read alsoInSystems from,
   // and without this line the one meaning it was handed reads as the only one.
@@ -176,8 +207,7 @@ function renderFound(c: FoundCode): string {
     for (const child of c.children) lines.push(renderCodeLine(child, renderHcpcsDates(child)));
   }
   if (c.childrenTruncated !== undefined) {
-    // medcode_browse_hierarchy lists only ICD-10-PCS sections, never a table row's
-    // codes, and the walk names the system: B00 is also an ICD-10-CM category.
+    // Name the system for PCS table rows such as B00 that also name a CM category.
     const retrieve =
       c.system === 'ICD10PCS'
         ? 'medcode_map_codes (direction children, system ICD10PCS)'
@@ -194,12 +224,13 @@ function renderFound(c: FoundCode): string {
 /** A miss's line in the Not found section. */
 function renderNotFound(n: NotFoundCode): string {
   const cands = n.candidateSystems?.length ? ` [${n.candidateSystems.join(', ')}]` : '';
-  return `- **${literal(n.code)}**: ${literal(n.reason)}${cands}`;
+  const links = n.replacedBy ? ` Replaced by: ${n.replacedBy.map(literal).join(', ')}` : '';
+  return `- **${literal(n.code)}**: ${literal(n.reason)}${cands}${links}`;
 }
 
 export const getCodeTool = tool('medcode_get_code', {
   title: 'Get Medical Code',
-  description: `Decode one or more US medical codes to their official descriptions across ICD-10-CM (diagnoses), ICD-10-PCS (inpatient procedures), HCPCS Level II (supplies/drugs/services), and RxNorm (drugs, by RXCUI). Also decodes a National Drug Code (NDC) directly to its RxNorm product offline, tagged \`source: "NDC"\` — hyphenated in an FDA segment configuration (4-4-2, 5-3-2, 5-4-1, or the 11-digit 5-4-2) or as bare 10/11 digits; any other segment widths are malformed and stay unresolved. Auto-detects the system from each code's shape, and a code written in ICD-10-CM dotted form (\`A01.00\`) resolves to ICD-10-CM; pass an explicit \`system\` when known. A notice identifies auto-detected values that could be ICD-9-CM V codes (e.g. V77.6). Accepts 1–50 codes and returns partial success: resolved codes in \`found\`, unresolved in \`notFound\` with a per-code reason, so one bad code never fails the batch. Every input is processed in request order. Only a batch where nothing resolves fails: with ambiguous_system and \`candidateSystems\` when every code exists in more than one bundled system, otherwise with no_codes_found. Set \`includeHierarchy\` to attach each code's parent and immediate children (with a \`childrenTruncated\` flag when a code has more children than the cap returns — walk the full set via medcode_map_codes, or medcode_browse_hierarchy outside ICD-10-PCS); an ICD-10-PCS table row's children are the complete codes that begin with it. The resolved \`system\` is echoed on every result for chaining into a billability check or a medcode_map_codes parents/children walk; a bare integer that resolves nowhere is named as a possible CPT / HCPCS Level I code, which is out of scope, except a bare 10/11-digit one, which is named as an NDC no bundled drug maps to; a value in ICD-9-CM form — a dotted all-digit code (\`250.00\`, \`00.1\`) or an external-cause code (\`E880.9\`) — resolves in no bundled system and is named as ICD-9-CM, which is not bundled; an ICD-10-PCS section value from medcode_browse_hierarchy (\`0\`) looked up under system ICD10PCS is named as a section, not a code; a code string that also exists in another bundled system carries \`alsoInSystems\` naming it, so a single answer to a colliding code is never mistaken for the only one.`,
+  description: `Decode 1–50 US medical codes in request order across ICD-10-CM diagnoses, ICD-10-PCS inpatient procedures, HCPCS Level II procedures and modifiers, and RxNorm drugs. Omit system to auto-detect mixed values and decode a National Drug Code directly to a product (source NDC). Accepts 4-4-2, 5-3-2, 5-4-1 or 5-4-2 segments, or 10/11 bare digits. An NDC label and typographic dashes are accepted. Other segment widths do not resolve. Dotted A01.00 favors ICD-10-CM. Each result names its system for chaining, with alsoInSystems for other holders. Set includeHierarchy to attach the parent and immediate children. When childrenTruncated, page with medcode_map_codes children or medcode_browse_hierarchy in that system. PCS table rows lead to complete codes. Set includeNotes for attributed ICD-10-CM tabular instructions. A partial result separates found and notFound, with reasons and any known direct replacements. When nothing resolves, ambiguous_system lists candidateSystems if every input is ambiguous, otherwise no_codes_found explains the misses. Auto-detected possible ICD-9-CM V codes such as V77.6 carry guidance. Dotted ICD-9-CM numbers (250.00, 00.1) and external causes (E880.9) never resolve. An ICD10PCS section such as 0 is a browse axis. Misses can identify possible CPT or CDT codes, incomplete prefixes and unmapped NDCs. Check notices for expired releases.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   sourceUrl: SOURCE_URL,
 
@@ -215,13 +246,19 @@ export const getCodeTool = tool('medcode_get_code', {
       .min(1)
       .max(50)
       .describe(
-        'Codes to decode (1–50). Mixed systems are fine — each is detected independently. An NDC decodes to its RxNorm product: hyphenated as 4-4-2, 5-3-2, 5-4-1, or 5-4-2, or as bare 10/11 digits.',
+        'Codes to decode (1–50). Mixed systems are fine — each is detected independently. An NDC decodes to its RxNorm product: hyphenated as 4-4-2, 5-3-2, 5-4-1, or 5-4-2, or as bare 10/11 digits. An optional NDC label (NDC, NDC: or NDC#) and typographic hyphens are accepted.',
       ),
     system: z
       .enum(SYSTEM_IDS)
       .optional()
       .describe(
         'Force every code to be looked up in this system, which also skips the NDC decode. Omit to auto-detect per code.',
+      ),
+    includeNotes: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Attach ICD-10-CM tabular notes from each code and its ancestors, independently of includeHierarchy. These are source instructions, not a judgment about using codes together.',
       ),
     includeHierarchy: z
       .boolean()
@@ -240,7 +277,11 @@ export const getCodeTool = tool('medcode_get_code', {
     notice: z
       .string()
       .optional()
-      .describe('Auto-detected inputs whose spelling could also indicate an ICD-9-CM V code.'),
+      .describe('Possible ICD-9-CM V codes, expired releases or unavailable tabular notes.'),
+  },
+
+  enrichmentTrailer: {
+    notice: { render: (notice: string) => `> ${literal(notice)}` },
   },
 
   errors: [
@@ -266,7 +307,9 @@ export const getCodeTool = tool('medcode_get_code', {
       : CodeIndexService.project;
     const found: FoundCode[] = [];
     const notFound: NotFoundCode[] = [];
-    // Bare integers that resolved nowhere — each likely a CPT / HCPCS Level I code.
+    const explanations: string[] = [];
+    const recoveries = new Set<string>();
+    // Keep five-digit CPT candidates grouped in the all-miss response.
     const outOfScope: string[] = [];
     // NDCs a forced `system` kept from the NDC decode below.
     const forcedNdcs: string[] = [];
@@ -377,13 +420,23 @@ export const getCodeTool = tool('medcode_get_code', {
           notFound.push({ code: echoValue(raw), reason: `${reason} ${ICD9CM_NOTE}` });
           return;
         }
-        // No bundled system holds it, so a bare integer is a likely CPT code.
-        if (!isBareInteger(raw)) {
-          notFound.push({ code: echoValue(raw), reason: `${reason}${vNote}` });
+        const detail = svc.explainCodeMiss(raw.trim(), input.system);
+        if (detail?.kind === 'cpt' && /^\d{5}$/.test(raw.trim())) {
+          outOfScope.push(raw.trim());
+          notFound.push({ code: echoValue(raw), reason: `${reason} ${svc.outOfScopeNote()}` });
           return;
         }
-        outOfScope.push(raw.trim());
-        notFound.push({ code: echoValue(raw), reason: `${reason} ${svc.outOfScopeNote()}` });
+        if (detail) {
+          explanations.push(detail.message);
+          if (detail.recovery) recoveries.add(detail.recovery);
+        }
+        notFound.push({
+          code: echoValue(raw),
+          reason: `${detail?.message ?? reason}${vNote}`,
+          ...(detail?.kind === 'history' && detail.replacedBy
+            ? { replacedBy: detail.replacedBy }
+            : {}),
+        });
       } else if (result.kind === 'ambiguous') {
         ambiguous.push({ code: raw.trim(), systems: result.systems });
         notFound.push({
@@ -395,12 +448,22 @@ export const getCodeTool = tool('medcode_get_code', {
         if (possibleV && !input.system) vHits.push(raw.trim());
         found.push({
           ...decode(result.row),
+          ...(input.includeNotes && result.row.system === 'ICD10CM'
+            ? { notes: svc.notesFor(result.row.code) }
+            : {}),
           ...(result.alsoIn.length > 0 ? { alsoInSystems: result.alsoIn } : {}),
         });
       }
     };
 
     for (const raw of input.codes) decodeInto(raw);
+
+    const expiry = svc.releaseNotice(
+      input.system ? [input.system] : notFound.length ? undefined : found.map((row) => row.system),
+    );
+    if (expiry) {
+      for (const miss of notFound) miss.reason = `${miss.reason} ${expiry}`;
+    }
 
     ctx.log.info('Decoded codes', {
       requested: input.codes.length,
@@ -446,6 +509,7 @@ export const getCodeTool = tool('medcode_get_code', {
         pcsSections.length > 0
           ? ` ICD-10-PCS sections, not codes: ${pcsSections.join(', ')}. ${PCS_SECTION_GUIDANCE}`
           : '',
+        ...explanations.map((message) => ` ${message}`),
         outOfScope.length > 0
           ? ` Bare integers with no match: ${quoted(outOfScope)}. ${svc.outOfScopeNote()}`
           : '',
@@ -453,7 +517,7 @@ export const getCodeTool = tool('medcode_get_code', {
           ? ` Values in ICD-9-CM form with no match: ${quoted(icd9)}. ${ICD9CM_NOTE}`
           : '',
         unmappedNdcs.length > 0
-          ? ` NDCs in a valid format that no bundled drug maps to: ${quoted(unmappedNdcs)}.`
+          ? ` NDCs in a valid format that no bundled drug maps to: ${quoted(unmappedNdcs)}. ${NDC_COVERAGE}`
           : '',
         forcedNdcs.length > 0
           ? ` National Drug Codes (NDC) looked up under an explicit system: ${quoted(forcedNdcs)}. Omit system to decode an NDC to its RxNorm product.`
@@ -464,11 +528,22 @@ export const getCodeTool = tool('medcode_get_code', {
       ].join('');
       throw ctx.fail(
         'no_codes_found',
-        `None of the ${input.codes.length} requested code(s) resolved in ${scope}.${notes}`,
+        [
+          `None of the ${input.codes.length} requested code(s) resolved in ${scope}.${notes}`,
+          expiry,
+        ]
+          .filter(Boolean)
+          .join(' '),
+        recoveries.size ? { recovery: { hint: [...recoveries].join(' ') } } : undefined,
       );
     }
 
-    if (vHits.length) ctx.enrich.notice(vCodeNotice(vHits));
+    const notices = vHits.length ? [vCodeNotice(vHits)] : [];
+    if (expiry) notices.push(expiry);
+    if (input.includeNotes && found.some((c) => c.system === 'ICD10CM' && !c.notes)) {
+      notices.push('ICD-10-CM tabular notes are unavailable in this index.');
+    }
+    if (notices.length) ctx.enrich.notice(notices.join(' '));
     return { found, notFound };
   },
 

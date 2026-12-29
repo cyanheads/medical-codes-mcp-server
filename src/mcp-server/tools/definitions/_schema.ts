@@ -14,13 +14,13 @@ export const lastValidDateSchema = z.iso
     'CMS HCPCS termination date, the last day the code may be used, in YYYY-MM-DD. Null when no date is on record or the system is outside HCPCS.',
   );
 
-/** The two CMS HCPCS record dates carried by decoded or searched code rows. */
+/** The code's own dates, independent of the overall release window. */
 export const hcpcsCodeDates = {
   addedDate: z.iso
     .date()
     .nullable()
     .describe(
-      'CMS HCPCS code added date in YYYY-MM-DD. Null when no date is on record or the system is outside HCPCS.',
+      'First valid date (YYYY-MM-DD) from the HCPCS file or an ICD-10 update. Null when the source does not establish a date.',
     ),
   lastValidDate: lastValidDateSchema,
 };

@@ -23,7 +23,7 @@ const RXCLASS_SOURCE_URL = 'https://rxnav.nlm.nih.gov/REST/rxclass/';
 export const listSystemsTool = tool('medcode_list_systems', {
   title: 'List Code Systems',
   description:
-    'List the bundled US medical code systems with their release identifiers, effective dates, and code counts, and the RxClass drug-class layer the class crosswalks read, with each source’s version. Confirms which ICD-10-CM fiscal year, ICD-10-PCS fiscal year, HCPCS Level II release, RxNorm normalized set, and RxClass sources are active before acting on any decode, search, or crosswalk result. The corpus is offline and built at package-build time — this call reports exactly which release is baked into the running server. ICD-10-CM/PCS are the US clinical modifications, not the ICD-10/ICD-11 base.',
+    'List the bundled US medical code systems with their release identifiers, effective dates, and code counts, the CMS NDC–HCPCS crosswalk quarter, and each RxClass source’s version. Confirms which ICD-10-CM fiscal year, ICD-10-PCS fiscal year, HCPCS Level II release, RxNorm normalized set, and RxClass sources are active before acting on any decode, search, or crosswalk result. The corpus is offline and built at package-build time — this call reports exactly which release is baked into the running server. ICD-10-CM/PCS are the US clinical modifications, not the ICD-10/ICD-11 base.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   sourceUrl: SOURCE_URL,
 
@@ -69,6 +69,15 @@ export const listSystemsTool = tool('medcode_list_systems', {
       .describe(
         'One entry per bundled code system, in canonical order — the systems the `system` inputs of the other tools accept.',
       ),
+    cmsCrosswalk: z
+      .object({
+        quarter: z.string().describe('CMS payment quarter, e.g. 2027 Q1.'),
+        effectiveStart: z.string().describe('First day covered, inclusive (YYYY-MM-DD).'),
+        effectiveEnd: z.string().describe('Last day covered, inclusive (YYYY-MM-DD).'),
+        sourceUrl: z.string().describe('CMS quarterly payment and crosswalk downloads.'),
+      })
+      .nullable()
+      .describe('CMS package data for ndc_to_hcpcs and hcpcs_to_ndc, null when absent.'),
     classLayer: z
       .object({
         classCount: z
@@ -109,7 +118,7 @@ export const listSystemsTool = tool('medcode_list_systems', {
       })
       .nullable()
       .describe(
-        'The RxClass drug-class layer the rxcui_to_classes and class_to_rxcuis directions of medcode_map_codes read — not a code system, so it has no entry in `systems`. Null when this build carries no class layer.',
+        'The RxClass drug-class layer the name_to_classes, rxcui_to_classes and class_to_rxcuis directions of medcode_map_codes read — not a code system, so it has no entry in `systems`. Null when this build carries no class layer.',
       ),
   }),
 
@@ -132,6 +141,7 @@ export const listSystemsTool = tool('medcode_list_systems', {
     });
     return {
       systems,
+      cmsCrosswalk: svc.cmsCrosswalk(),
       classLayer: layer ? { ...layer, sourceUrl: RXCLASS_SOURCE_URL } : null,
     };
   },
@@ -159,16 +169,25 @@ export const listSystemsTool = tool('medcode_list_systems', {
         );
     }
 
+    const cms = result.cmsCrosswalk;
+    lines.push(
+      '',
+      '## CMS NDC–HCPCS crosswalk',
+      '',
+      cms
+        ? `${literal(cms.quarter)}, ${cms.effectiveStart} through ${cms.effectiveEnd} inclusive. Source: ${markdownLink(cms.sourceUrl, cms.sourceUrl)}`
+        : 'Not present in this build — ndc_to_hcpcs and hcpcs_to_ndc are unavailable.',
+    );
     lines.push('', '## RxClass drug-class layer', '');
     const layer = result.classLayer;
     if (!layer) {
       lines.push(
-        'Not present in this build — the rxcui_to_classes and class_to_rxcuis directions of medcode_map_codes are unavailable.',
+        'Not present in this build — the name_to_classes, rxcui_to_classes and class_to_rxcuis directions of medcode_map_codes are unavailable.',
       );
       return [{ type: 'text', text: lines.join('\n') }];
     }
     lines.push(
-      `${layer.classCount} classes and ${layer.edgeCount} drug–class edges over the RxNorm concepts above, read by medcode_map_codes rxcui_to_classes and class_to_rxcuis. Source: ${markdownLink(layer.sourceUrl, layer.sourceUrl)}`,
+      `${layer.classCount} classes and ${layer.edgeCount} drug–class edges over the RxNorm concepts above, read by medcode_map_codes name_to_classes, rxcui_to_classes and class_to_rxcuis. Source: ${markdownLink(layer.sourceUrl, layer.sourceUrl)}`,
       '',
       '| Source | Version | Classes | Edges | Fetched |',
       '|:---|:---|---:|---:|:---|',

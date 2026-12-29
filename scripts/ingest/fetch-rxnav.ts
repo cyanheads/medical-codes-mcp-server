@@ -40,18 +40,10 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CONCEPT_TTYS } from './rxnorm-ttys.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const BASE = 'https://rxnav.nlm.nih.gov/REST';
-
-/**
- * Concept TTYs stored as `codes(RXNORM)` rows. Ingredients (IN/PIN/MIN), brand
- * names (BN), and the clinical/branded drug products + packs (SCD/SBD/GPCK/BPCK) —
- * the set that answers name→RXCUI, get_code on an RXCUI, and the ingredient/brand
- * crosswalk targets. Drug components and dose forms are intentionally excluded:
- * they are not lookup targets for any bundled direction and would only add noise.
- */
-const CONCEPT_TTYS = ['IN', 'PIN', 'MIN', 'BN', 'SCD', 'SBD', 'GPCK', 'BPCK'] as const;
 
 /** TTYs that carry NDCs and ingredient/brand edges — the per-product fan-out set. */
 const PRODUCT_TTYS = new Set(['SCD', 'SBD', 'GPCK', 'BPCK']);

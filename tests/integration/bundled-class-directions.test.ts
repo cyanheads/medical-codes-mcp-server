@@ -189,7 +189,7 @@ describe('rxcui_to_classes on the shipped index', () => {
     expect(page.hits).toEqual([]);
     expect(page.notice).toContain('DEA schedules on drug products');
     expect(page.notice).toContain('does not mean it is unscheduled');
-    expect(page.notice).toContain('name_to_rxcui');
+    expect(page.notice).toContain('rxcui_to_products');
     expect(readCommonMark(text)).toContain(page.notice as string);
     const scheduled = await mapPage({
       from: product?.rxcui,
@@ -204,7 +204,9 @@ describe('rxcui_to_classes on the shipped index', () => {
   it('returns an empty success with a notice for the brand name Glucophage (151827)', async () => {
     const { page, text } = await mapPage({ from: '151827', direction: 'rxcui_to_classes' });
     expect(page.hits).toEqual([]);
-    expect(page.notice).toMatch(/Brand-name concepts carry no classes/);
+    expect(page.notice).toMatch(
+      /RxClass attaches classes to ingredients and drug products, never to a brand name\./,
+    );
     expect(readCommonMark(text)).toContain(page.notice as string);
   });
 
@@ -219,11 +221,11 @@ describe('rxcui_to_classes on the shipped index', () => {
 });
 
 describe('class_to_rxcuis on the shipped index', () => {
-  it('walks CSA schedule II through nextCursor to its 620 direct members', async () => {
+  it('walks CSA schedule II through nextCursor to its 613 direct members', async () => {
     const { hits, pages } = await walk({ from: 'SCHEDULE2', direction: 'class_to_rxcuis' });
     expect(pages).toBe(13);
-    expect(hits).toHaveLength(620);
-    expect(new Set(hits.map((h) => h.value)).size).toBe(620);
+    expect(hits).toHaveLength(613);
+    expect(new Set(hits.map((h) => h.value)).size).toBe(613);
     const members = db
       .query("SELECT COUNT(DISTINCT rxcui) AS n FROM rxclass_edge WHERE class_id = 'SCHEDULE2'")
       .get() as { n: number };
@@ -289,15 +291,15 @@ describe('class_to_rxcuis on the shipped index', () => {
     expect(readCommonMark(text)).toContain(page.notice as string);
   });
 
-  it('walks the largest class (D004342, 3,177 edges) to completion at the page ceiling', async () => {
+  it('walks the largest class (D004342, 3,176 edges) to completion at the page ceiling', async () => {
     const { hits, pages } = await walk({
       from: 'D004342',
       direction: 'class_to_rxcuis',
       limit: 200,
     });
     expect(pages).toBe(16);
-    expect(hits).toHaveLength(3177);
-    expect(new Set(hits.map((h) => `${h.value}|${h.source}|${h.relation}`)).size).toBe(3177);
+    expect(hits).toHaveLength(3176);
+    expect(new Set(hits.map((h) => `${h.value}|${h.source}|${h.relation}`)).size).toBe(3176);
   });
 
   it('resolves a CVX class ID, a bare integer, as a class', async () => {
@@ -315,7 +317,7 @@ describe('class_to_rxcuis on the shipped index', () => {
 
 describe('class-direction misses on the shipped index', () => {
   it.each([
-    [{ from: '99999999', direction: 'rxcui_to_classes' }, /No bundled code matches "99999999"/],
+    [{ from: '99999999', direction: 'rxcui_to_classes' }, /No RxNorm concept matches "99999999"/],
     [{ from: 'N0000999999', direction: 'class_to_rxcuis' }, /No bundled RxClass class has the ID/],
     [{ from: 'A10BA02', direction: 'class_to_rxcuis' }, /No bundled RxClass class has the ID/],
   ])('fails %j with no_mapping', async (args, message) => {
@@ -405,10 +407,10 @@ describe('medcode_list_systems on the shipped index', () => {
       );
     }
     expect(out.classLayer.classCount).toBe(20_723);
-    expect(out.classLayer.edgeCount).toBe(87_269);
+    expect(out.classLayer.edgeCount).toBe(87_434);
 
     const text = textOf(result);
-    expect(text).toContain('| MEDRT | 2026.09.08 | 5812 | 55819 |');
+    expect(text).toContain('| MEDRT | 2026.11.02 | 5826 | 56005 |');
     expect(text).toContain('| CDC | none published | 114 | 1044 |');
   });
 
@@ -416,7 +418,7 @@ describe('medcode_list_systems on the shipped index', () => {
     const result = await call(listSystemsTool, {});
     const text = textOf(result);
     expect(text).toContain(
-      '- **RxNorm** source: [https://rxnav.nlm.nih.gov/](<https://rxnav.nlm.nih.gov/>) (RxNav snapshot fetched 2026-10-25T01:11:21.811Z)',
+      '- **RxNorm** source: [https://rxnav.nlm.nih.gov/](<https://rxnav.nlm.nih.gov/>) (RxNav snapshot fetched 2026-12-29T14:48:30.203Z)',
     );
   });
 });

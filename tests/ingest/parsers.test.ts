@@ -249,13 +249,36 @@ describe('parseHcpcsAnweb', () => {
     expect(rows[0]?.shortDesc).toBe('Non-emer transport');
   });
 
-  it('skips modifier rows (2-char value at pos 4-5, blank pos 1-3)', () => {
-    // Modifier rows trim to a sub-5-char code at pos 1-5 and are not lookup codes.
+  it('reads modifier primary and continuation records without creating procedure codes', () => {
     const modifierLine = `   A1${'00100'}7${'Dressing for one wound'.padEnd(80)}`.padEnd(292);
-    const rows = parseHcpcsAnweb(modifierLine, '20260101');
-    expect(rows).toEqual([]);
+    const continuation = '   A1002008(continued)';
+    const rows = parseHcpcsAnweb([modifierLine, continuation].join('\n'), '20260101');
+    expect(rows).toEqual([
+      expect.objectContaining({
+        code: 'A1',
+        chapter: 'MODIFIER',
+        parent: 'MODIFIER',
+        header: false,
+        billable: false,
+        longDesc: 'Dressing for one wound (continued)',
+      }),
+    ]);
     // The October layout right-trims modifier continuation rows the same way.
     expect(parseHcpcsAnweb('   AQ002008(hpsa)', '20260101')).toEqual([]);
+  });
+
+  it('keeps future HCPCS rows searchable but inactive until the added date', () => {
+    const row = anwebLine({
+      code: 'J7065',
+      long: 'Infusion',
+      effective: '20270401',
+      actionEffective: '20261230',
+    });
+    expect(parseHcpcsAnweb(row, '20270331')[0]).toMatchObject({
+      effective: '20270401',
+      billable: false,
+    });
+    expect(parseHcpcsAnweb(row, '20270401')[0]?.billable).toBe(true);
   });
 
   it('parses a right-trimmed file (October layout) to the same rows as a padded one (January layout)', () => {
@@ -301,16 +324,16 @@ describe('parseHcpcsAnweb', () => {
 
 describe('hcpcsRelease', () => {
   it.each([
-    ['HCPC2026_JAN_ANWEB_01122026.txt', 'HCPCS 2026 January', '2026-01-01'],
-    ['HCPC2026_APR_ANWEB_v2.txt', 'HCPCS 2026 April', '2026-04-01'],
-    ['HCPC2026_JUL_ANWEB.txt', 'HCPCS 2026 July', '2026-07-01'],
-    ['HCPC2026_OCT_ANWEB_09232026.txt', 'HCPCS 2026 October', '2026-10-01'],
-    ['hcpc2027_jan_anweb.txt', 'HCPCS 2027 January', '2027-01-01'],
-  ])('labels %s as %s, effective %s through the year end', (fileName, releaseId, start) => {
+    ['HCPC2026_JAN_ANWEB_01122026.txt', 'HCPCS 2026 January', '2026-01-01', '2026-03-31'],
+    ['HCPC2026_APR_ANWEB_v2.txt', 'HCPCS 2026 April', '2026-04-01', '2026-06-30'],
+    ['HCPC2026_JUL_ANWEB.txt', 'HCPCS 2026 July', '2026-07-01', '2026-09-30'],
+    ['HCPC2026_OCT_ANWEB_09232026.txt', 'HCPCS 2026 October', '2026-10-01', '2026-12-31'],
+    ['hcpc2027_jan_anweb.txt', 'HCPCS 2027 January', '2027-01-01', '2027-03-31'],
+  ])('labels %s as %s, effective %s through %s', (fileName, releaseId, start, end) => {
     expect(hcpcsRelease(fileName)).toEqual({
       releaseId,
       effectiveStart: start,
-      effectiveEnd: `${start.slice(0, 4)}-12-31`,
+      effectiveEnd: end,
     });
   });
 

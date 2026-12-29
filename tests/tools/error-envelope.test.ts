@@ -289,7 +289,8 @@ describe('handler-thrown failures', () => {
     const CPT = /If this is a CPT or HCPCS Level I code, those are out of scope/;
 
     it.each([
-      ['1049631', ['ICD-10-PCS', 'RxNorm'], true],
+      ['1049631', ['ICD-10-PCS', 'RxNorm'], false],
+      ['99213', ['RxNorm'], true],
       ['R9999', ['ICD-10-CM', 'HCPCS Level II'], false],
       ['E11.99', ['ICD-10-CM'], false],
     ] as const)('names every shape %s fits on both surfaces', async (code, labels, cpt) => {
@@ -347,8 +348,8 @@ describe('handler-thrown failures', () => {
     it.each([
       // A dot elsewhere, a one-digit value the fixture holds no section for, and no system.
       [{ code: '2500.0' }, false],
-      [{ code: '3', system: 'ICD10PCS' }, true],
-      [{ code: '0' }, true],
+      [{ code: '3', system: 'ICD10PCS' }, false],
+      [{ code: '0' }, false],
     ])('leaves %j without either note', async (args, cpt) => {
       const result = await callWithRawArgs(checkCodeTool, args);
       const envelope = result.structuredContent as ErrorEnvelope;
@@ -441,7 +442,7 @@ describe('argument rejections', () => {
   // https://github.com/cyanheads/medical-codes-mcp-server/issues/34
   it.each([
     ['a value outside the class types', 'ATC'],
-    ['a blank value, which the enum does not read as omitted', ''],
+    ['whitespace only', '   '],
   ])('rejects a classType that is %s, naming the accepted types', async (_label, classType) => {
     const result = await callWithRawArgs(mapCodesTool, {
       from: '161',

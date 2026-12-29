@@ -26,6 +26,7 @@ CREATE TABLE codes (
   parent      TEXT,
   effective   TEXT,
   terminated  TEXT,
+  header_from TEXT,
   PRIMARY KEY (system, code)
 ) WITHOUT ROWID;
 
@@ -129,8 +130,8 @@ export const RXCLASS_TABLES = ['rxclass_class', 'rxclass_edge', 'rxclass_source'
  * and fixture scripts use this so FTS population is centralized. `code` is the
  * storage form (no dots).
  */
-export const INSERT_CODE_SQL = `INSERT INTO codes (system, code, short_desc, long_desc, billable, header, chapter, parent, effective, terminated)
-   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+export const INSERT_CODE_SQL = `INSERT INTO codes (system, code, short_desc, long_desc, billable, header, chapter, parent, effective, terminated, header_from)
+   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
 export const INSERT_FTS_SQL = `INSERT INTO codes_fts (system, code, short_desc, long_desc) VALUES (?, ?, ?, ?)`;
 

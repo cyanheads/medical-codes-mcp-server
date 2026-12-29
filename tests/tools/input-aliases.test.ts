@@ -21,7 +21,10 @@ import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 
+import { browseHierarchyTool } from '@/mcp-server/tools/definitions/browse-hierarchy.tool.js';
+import { checkCodeTool } from '@/mcp-server/tools/definitions/check-code.tool.js';
 import { getCodeTool } from '@/mcp-server/tools/definitions/get-code.tool.js';
+import { mapCodesTool } from '@/mcp-server/tools/definitions/map-codes.tool.js';
 import { searchCodesTool } from '@/mcp-server/tools/definitions/search-codes.tool.js';
 import { ensureIndex } from '../helpers/index-fixture.ts';
 
@@ -40,6 +43,75 @@ beforeAll(async () => {
 });
 
 describe('argument-key normalization', () => {
+  it.each([
+    ['E11', 'children'],
+    ['198440', 'rxcui_to_ingredients'],
+  ])('maps code %s through the from field on %s', async (code, direction) => {
+    const canonical = await callWithRawArgs(mapCodesTool, { from: code, direction });
+    expect(canonical.structuredContent).toMatchObject({
+      from: code,
+      direction,
+      hits: expect.any(Array),
+    });
+    const aliased = await callWithRawArgs(mapCodesTool, { code, direction });
+    expect(aliased.structuredContent).toEqual(canonical.structuredContent);
+    expect(aliased.content).toEqual(canonical.content);
+  });
+
+  it.each([
+    [{ code: 'E11', from: 'E11' }, 'code'],
+    [{ code: ' ' }, 'from'],
+    [{ code: 'E11', stray: true }, 'stray'],
+  ])('rejects invalid map source %j', async (args, field) => {
+    const reply = await callWithRawArgs(mapCodesTool, { ...args, direction: 'children' });
+    expect(reply.structuredContent).toMatchObject({
+      error: {
+        code: -32602,
+        message: expect.stringContaining(field),
+        data: { reason: 'invalid_arguments' },
+      },
+    });
+    expect(reply.content).toEqual(
+      expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining(field) })]),
+    );
+  });
+
+  it('advertises from as the required mapping source', () => {
+    const schema = z.toJSONSchema(mapCodesTool.input, { io: 'input' });
+    expect(schema.required).toEqual(['from', 'direction']);
+    expect(schema.properties).not.toHaveProperty('code');
+  });
+  it.each([
+    [checkCodeTool, { code: 'E11.9' }, { system: '' }],
+    [getCodeTool, { code: 'E11.9' }, { system: '' }],
+    [searchCodesTool, { query: 'cholera' }, { system: '' }],
+    [mapCodesTool, { from: '161', direction: 'rxcui_to_classes' }, { classType: '', system: '' }],
+    [mapCodesTool, { from: 'E11', direction: 'children' }, { classType: '', system: '' }],
+  ] as const)('omits empty optional enums on %s', async (tool, args, empty) => {
+    const omitted = await callWithRawArgs(tool, args);
+    const supplied = await callWithRawArgs(tool, { ...args, ...empty });
+    expect(supplied.isError).toBeFalsy();
+    expect(supplied.structuredContent).toEqual(omitted.structuredContent);
+    expect(supplied.content).toEqual(omitted.content);
+  });
+
+  it('still requires the browse system and rejects whitespace-only filters', async () => {
+    for (const [tool, args] of [
+      [browseHierarchyTool, { system: '' }],
+      [checkCodeTool, { code: 'E11.9', system: '  ' }],
+    ] as const) {
+      const reply = await callWithRawArgs(tool, args);
+      expect(reply.structuredContent).toMatchObject({
+        error: { code: -32602, data: { reason: 'invalid_arguments' } },
+      });
+      expect(reply.content).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ text: expect.stringContaining('system') }),
+        ]),
+      );
+    }
+  });
+
   it('accepts code as a synonym for a batch of one', async () => {
     const canonical = await callWithRawArgs(getCodeTool, { codes: ['A00.0'] });
     const aliased = await callWithRawArgs(getCodeTool, { code: 'A00.0' });
@@ -135,6 +207,7 @@ describe('argument-key normalization', () => {
     expect(Object.keys(inputSchema.properties ?? {})).toEqual([
       'codes',
       'system',
+      'includeNotes',
       'includeHierarchy',
     ]);
     expect(inputSchema.required).toEqual(['codes']);

@@ -55,6 +55,7 @@ describe('an index without the RxClass layer', () => {
   });
 
   it.each([
+    [{ from: 'beta blocker', direction: 'name_to_classes' }],
     [{ from: '198440', direction: 'rxcui_to_classes' }],
     [{ from: 'N0000008836', direction: 'class_to_rxcuis' }],
     // The fields are not the news: dropping them would only reach this same error.
@@ -102,7 +103,7 @@ describe('an index without the RxClass layer', () => {
     expect(out.systems.map((s) => s.system)).toEqual(['ICD10CM', 'ICD10PCS', 'HCPCS', 'RXNORM']);
     expect(out.classLayer).toBeNull();
     expect(textOf(result)).toContain(
-      'Not present in this build — the rxcui_to_classes and class_to_rxcuis directions of medcode_map_codes are unavailable.',
+      'Not present in this build — the name_to_classes, rxcui_to_classes and class_to_rxcuis directions of medcode_map_codes are unavailable.',
     );
   });
 });

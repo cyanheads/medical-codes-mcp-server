@@ -15,10 +15,11 @@ import { internalError } from '@cyanheads/mcp-ts-core/errors';
 import { logger, requestContextService, runtimeCaps } from '@cyanheads/mcp-ts-core/utils';
 
 import { getServerConfig } from '@/config/server-config.js';
+import { type CmsPackage, cmsCrosswalk, isCmsDirection, mapCms } from './cms-crosswalk.js';
+import { explainMiss, noMatch } from './code-miss.js';
 import {
   detectSystems,
   ICD10PCS_PARTIAL_RE,
-  isBareInteger,
   isIcd9cmForm,
   isIcd10cmDisplayForm,
   isPossibleIcd9cmVCode,
@@ -26,6 +27,9 @@ import {
   ndcCandidates,
 } from './detect.js';
 import { quoteValue } from './echo.js';
+import { hasTable } from './index-table.js';
+import { relatedDrugs } from './related-drugs.js';
+import { RxClassNames } from './rxclass-names.js';
 import {
   displayCode,
   ICD10CM_MAX_LENGTH,
@@ -37,6 +41,10 @@ import {
   RXCLASS_TABLES,
   storageCode,
 } from './schema.js';
+import { chapterGuidance, type SearchFilters, searchSql } from './search.js';
+import { drugNamePatterns, MAX_QUERY_TERMS } from './search-query.js';
+import { fetchPage, hasAnyRow } from './sql-page.js';
+import { type BrowseCode, cmNavigation, cmNotes } from './tabular.js';
 import {
   type BuildMetaRow,
   type CheckStatus,
@@ -54,6 +62,7 @@ import {
   SYSTEM_TRAITS,
   type SystemId,
 } from './types.js';
+import { billablePredicate, formatDate, isBillableNow, todayYyyymmdd } from './validity.js';
 
 /**
  * Uniform read-only SQLite handle the service queries through. Both drivers
@@ -61,7 +70,7 @@ import {
  * this `query(sql) → { all, get }` shape by {@link openDriver} — the only place
  * the two driver APIs differ (`.query()` vs `.prepare()`).
  */
-interface SqliteDb {
+export interface SqliteDb {
   close(): void;
   query(sql: string): SqliteStatement;
 }
@@ -111,7 +120,7 @@ async function openDriver(dbPath: string): Promise<SqliteDb> {
 
 /** A decoded code with display form and derived flags, the shape tools return. */
 export interface DecodedCode {
-  /** CMS HCPCS code added date, independently of the action effective date. */
+  /** Code start, when known independently of the release window. */
   addedDate: string | null;
   /** Null when the code's system has no billing concept (see {@link SYSTEM_TRAITS}). */
   billable: boolean | null;
@@ -151,25 +160,36 @@ export interface CheckResult {
    * validity verdict to give; the flag lets the caller point at the NDC decode.
    */
   ndc?: true;
+  /** A more specific next step for a recognized miss. */
+  recovery?: string;
+  /** Direct successors published for an identifier missing from the current release. */
+  replacedBy?: string[];
   status: CheckStatus;
   system: SystemId;
   whyNot?: string;
 }
 
 /** One crosswalk hit with the edge/provenance that produced it. */
-export interface MapHit {
+export interface MapHit extends Partial<CmsPackage> {
+  /** Only hierarchy targets carry the same date and billing fields as a decode. */
+  addedDate?: string | null;
+  billable?: boolean | null;
   /** The RxClass class type, on the class directions' hits only. */
   classType?: RxClassType;
   /**
    * The target's RxNorm concept type: `IN` / `PIN` / `MIN` on ingredient hits and
    * `BN` on brand hits (carried straight off the edge's `rxnorm_rel.target_type`),
    * and the concept's term type (its `codes.chapter`) on `name_to_rxcui`,
-   * `ndc_to_rxcui`, and `class_to_rxcuis` hits. Absent on every other direction —
+   * `ndc_to_rxcui`, `rxcui_to_products` and `class_to_rxcuis` hits. Absent on every other direction —
    * hierarchy targets are codes, `rxcui_to_ndc` targets are packages, and class
    * targets are classes, none of which has an RxNorm concept type.
    */
   conceptType?: string;
   description?: string;
+  header?: boolean;
+  lastValidDate?: string | null;
+  /** Distinct directly linked RXCUIs, including contraindication edges. */
+  memberCount?: number;
   /** The RxClass relationship (lowercased rela), on the class directions' hits only. */
   relation?: string;
   /**
@@ -213,6 +233,8 @@ export interface MapPage {
    * source through the system path, so the drug directions never carry it.
    */
   alsoIn?: SystemId[];
+  /** A header with children need not have any currently billable descendants. */
+  hasChildren?: boolean;
   hasMore: boolean;
   hits: MapHit[];
   kind: 'ok';
@@ -224,15 +246,15 @@ export interface MapPage {
    */
   sourceClasses?: ClassNode[];
   /**
-   * On an empty `rxcui_to_classes` result only: the source RXCUI's RxNorm term
-   * type (`IN`, `BN`, `SCD`, …) — what an empty page's notice explains the
-   * absence by, since RxClass records some class types on products alone.
+   * Source term type where an empty result or a derived hit needs qualification.
    */
   sourceConceptType?: string;
 }
 
 /** A FTS search hit. */
-export interface SearchHit extends DecodedCode {}
+export interface SearchHit extends DecodedCode {
+  matchedTerm?: string;
+}
 
 /**
  * What {@link CodeIndexService.resolveSystems} decided for one code string.
@@ -250,16 +272,6 @@ interface Resolution {
 }
 
 const FALLBACK_DB_FILENAME = 'medical-codes.db';
-
-/**
- * Systems whose `short_desc` column holds a placeholder rather than a description
- * ({@link SYSTEM_TRAITS}) — RxNorm stores its term type there. Text matching reads
- * only `long_desc` for these, so a query equal to or inside a term type (`SBD`,
- * `in`) cannot return every concept of that type. As an SQL list of the closed
- * system-id enum, for inlining.
- */
-const LONG_DESC_ONLY_SYSTEMS = SYSTEM_IDS.filter((sys) => !SYSTEM_TRAITS[sys].shortDescription);
-const LONG_DESC_ONLY_SQL = LONG_DESC_ONLY_SYSTEMS.map((sys) => `'${sys}'`).join(', ');
 
 /**
  * An SQL sort key putting class types in {@link RXCLASS_CLASS_TYPES} order — EPC,
@@ -293,12 +305,14 @@ export class CodeIndexService {
   private readonly db: SqliteDb;
   readonly dbPath: string;
   private readonly rowByCode: SqliteStatement;
+  private readonly classNames: RxClassNames;
 
   private constructor(db: SqliteDb, dbPath: string) {
     this.db = db;
     this.dbPath = dbPath;
     // Membership probes run once per candidate system. Node prepares each query afresh.
     this.rowByCode = db.query('SELECT * FROM codes WHERE system = ? AND code = ?');
+    this.classNames = new RxClassNames(db);
   }
 
   /**
@@ -354,10 +368,7 @@ export class CodeIndexService {
    */
   ftsPhrases(tokens: readonly string[]): string[] {
     if (tokens.length === 0) return [];
-    this.db.query('DELETE FROM temp.query_terms').run();
-    this.db
-      .query('INSERT INTO temp.query_terms(rowid, x) SELECT key, value FROM json_each(?)')
-      .run(JSON.stringify(tokens));
+    this.loadQueryTerms(tokens);
     const terms = tokens.map((): string[] => []);
     for (const row of this.db
       .query('SELECT doc, term FROM temp.query_terms_vocab ORDER BY doc, "offset"')
@@ -371,6 +382,33 @@ export class CodeIndexService {
       seen.add(phrase);
       return true;
     });
+  }
+
+  /**
+   * The leading `tokens` whose words total at most {@link MAX_QUERY_TERMS}, as the
+   * tokenizer splits them. None when one token alone holds more, since no stored text
+   * is that long and every term must match.
+   */
+  private withinWordLimit(tokens: readonly string[]): string[] {
+    this.loadQueryTerms(tokens);
+    let total = 0;
+    let end = tokens.length;
+    for (const { doc, words } of this.db
+      .query('SELECT doc, COUNT(*) AS words FROM temp.query_terms_vocab GROUP BY doc ORDER BY doc')
+      .all() as { doc: number; words: number }[]) {
+      if (words > MAX_QUERY_TERMS) return [];
+      total += words;
+      if (total > MAX_QUERY_TERMS) end = Math.min(end, doc);
+    }
+    return tokens.slice(0, end);
+  }
+
+  /** Replace the private tokenizer table's rows with `tokens`, each keyed by its position. */
+  private loadQueryTerms(tokens: readonly string[]): void {
+    this.db.query('DELETE FROM temp.query_terms').run();
+    this.db
+      .query('INSERT INTO temp.query_terms(rowid, x) SELECT key, value FROM json_each(?)')
+      .run(JSON.stringify(tokens));
   }
 
   /**
@@ -398,6 +436,7 @@ export class CodeIndexService {
       longDesc: (raw.long_desc as string | null) ?? null,
       billable: Number(raw.billable ?? 0),
       header: Number(raw.header ?? 0),
+      ...(typeof raw.header_from === 'string' ? { headerFrom: raw.header_from } : {}),
       chapter: (raw.chapter as string | null) ?? null,
       parent: (raw.parent as string | null) ?? null,
       effective: (raw.effective as string | null) ?? null,
@@ -422,7 +461,7 @@ export class CodeIndexService {
       billable: traits.billing ? isBillableNow(row, todayYyyymmdd()) : null,
       header: CodeIndexService.isHeader(row),
       chapter: row.chapter,
-      addedDate: row.system === 'HCPCS' && row.effective ? formatDate(row.effective) : null,
+      addedDate: row.effective ? formatDate(row.effective) : null,
       lastValidDate: row.system === 'HCPCS' && row.terminated ? formatDate(row.terminated) : null,
     };
   }
@@ -436,6 +475,7 @@ export class CodeIndexService {
    * `valid_header` on a check.
    */
   private static isHeader(row: CodeRow): boolean {
+    if (row.headerFrom) return todayYyyymmdd() >= row.headerFrom;
     return (
       row.header === 1 ||
       (row.system === 'ICD10PCS' && row.code.length === ICD10PCS_TABLE_ROW_LENGTH)
@@ -627,7 +667,7 @@ export class CodeIndexService {
     if (!ndc) return null;
     const identity = `${quoteValue(value)} is a National Drug Code (NDC) — a package identifier, not a code in any bundled code system, so it has no validity or billing verdict.`;
     if (ndc.kind === 'unmapped') {
-      return `${identity} It is well-formed, but no bundled drug maps to it${normalizedNote(ndc.normalized)}.`;
+      return `${identity} It is well-formed, but no bundled drug maps to it${normalizedNote(ndc.normalized)}. ${NDC_COVERAGE}`;
     }
     const products = ndc.rows.map((row) =>
       row.longDesc ? `${row.code} (${row.longDesc})` : row.code,
@@ -657,40 +697,6 @@ export class CodeIndexService {
   }
 
   /**
-   * The single SQL pagination primitive behind every capped query path
-   * (children, FTS search, drug-name crosswalk, browse). Appends
-   * `LIMIT ? OFFSET ?` to the caller's `sql` — which must already carry a fully
-   * deterministic `ORDER BY` — fetches `limit + 1` rows, and slices back to
-   * `limit`. Whether the extra row came back IS `hasMore`: an exact signal that
-   * replaces the `rows.length >= limit` heuristic (which false-positives when the
-   * corpus holds exactly `limit` matches). One primitive, many callers; each
-   * builds its own `WHERE`/`ORDER BY`, only the offset/limit mechanics are shared.
-   */
-  private fetchPage(
-    sql: string,
-    params: readonly unknown[],
-    page: Page,
-  ): { rows: Record<string, unknown>[]; hasMore: boolean } {
-    const rows = this.db
-      .query(`${sql} LIMIT ? OFFSET ?`)
-      .all(...params, page.limit + 1, page.offset) as Record<string, unknown>[];
-    const hasMore = rows.length > page.limit;
-    return { rows: hasMore ? rows.slice(0, page.limit) : rows, hasMore };
-  }
-
-  /**
-   * Whether a query matches at least one row, ignoring any page window. The
-   * existence probe that separates "this source has no mapping at all" from "the
-   * requested page starts past the end of a mapping that does exist" — an empty
-   * page alone cannot tell those apart, and reporting the second as the first
-   * makes a paginated direction contradict the unpaginated call before it. Only
-   * runs on an empty page, so a page with hits costs nothing extra.
-   */
-  private hasAnyRow(sql: string, params: readonly unknown[]): boolean {
-    return !!this.db.query(`${sql} LIMIT 1`).get(...params);
-  }
-
-  /**
    * Immediate children of a code within its system, one page at a time —
    * {@link childrenQuery} says which rows those are. `hasMore` reports whether
    * children beyond this page exist, so callers can paginate or disclose
@@ -703,11 +709,11 @@ export class CodeIndexService {
     page: Page,
   ): { children: DecodedCode[]; hasMore: boolean; pastEnd: boolean } {
     const { sql, params } = this.childrenQuery(system, parentCode);
-    const { rows, hasMore } = this.fetchPage(sql, params, page);
+    const { rows, hasMore } = fetchPage(this.db, sql, params, page);
     return {
       children: rows.map((r) => CodeIndexService.decode(CodeIndexService.toCodeRow(r))),
       hasMore,
-      pastEnd: rows.length === 0 && page.offset > 0 && this.hasAnyRow(sql, params),
+      pastEnd: rows.length === 0 && page.offset > 0 && hasAnyRow(this.db, sql, params),
     };
   }
 
@@ -761,7 +767,8 @@ export class CodeIndexService {
     ) {
       if (this.getRow(level, 'ICD10CM')) break;
       if (
-        this.hasAnyRow(
+        hasAnyRow(
+          this.db,
           "SELECT 1 AS hit FROM codes INDEXED BY idx_codes_parent WHERE system = 'ICD10CM' AND parent = ?",
           [level],
         )
@@ -822,123 +829,33 @@ export class CodeIndexService {
     };
   }
 
-  /**
-   * Full-text search over code descriptions, one page at a time. Recall comes from
-   * two tiers in a SINGLE ordered query so it paginates as one set:
-   *
-   *  - tier 0 — FTS5 `MATCH` rows (every token required, prefix-matched), ranked by
-   *    bm25. The precise, common case, ranked first.
-   *  - tier 1 — substring (`LIKE '%token%'`, AND across tokens) rows the FTS set did
-   *    NOT already contain. This is what recalls a single-token compound the prefix
-   *    match misses — "polyneuropathy"/"mononeuropathy" for a "neuropathy" query —
-   *    an undercoding trap for a billing tool. Same unindexed-`LIKE` precedent the
-   *    RxNorm `name_to_rxcui` crosswalk already runs at comparable scale.
-   *
-   * A query past {@link MAX_QUERY_TERMS} distinct terms runs its first that many, and
-   * `unappliedTerms` counts the rest. The FTS tier states each phrase the index reads
-   * once ({@link CodeIndexService.ftsPhrases}); the substring tier tests every token.
-   *
-   * The system/billable/chapter filters apply to BOTH tiers so added recall never
-   * escapes the requested scope. Both tiers read `long_desc` alone for a
-   * {@link LONG_DESC_ONLY_SYSTEMS} row: the FTS tier keeps such a row only when a
-   * second, `long_desc`-restricted MATCH also returns it, so its bm25 — and every
-   * other row's — is the one the single MATCH computes. Neither restriction is
-   * added when the `system` filter excludes those systems, so that query is
-   * unchanged. `ORDER BY (tier, ord, system, code)` is a total
-   * order — `(system, code)` is unique — so `fetchPage` walks the merged set with an
-   * exact `hasMore`, and consecutive offset pages reconstruct it (page1 ⧺ page2 ==
-   * unpaged 2×limit) exactly as a single-tier query would. Building this as two
-   * separately-fetched sets merged in JS would break that reconstruction, so it must
-   * stay one query.
-   */
+  /** Search one ranked set, or list dated codes in date order without a query. */
   searchFts(
-    queryText: string,
-    filters: {
-      system?: SystemId;
-      billableOnly?: boolean;
-      chapter?: string;
-      offset?: number;
-      limit: number;
-    },
+    queryText: string | undefined,
+    filters: SearchFilters,
   ): { codes: SearchHit[]; hasMore: boolean; unappliedTerms?: number } {
-    const distinct = tokenizeQuery(queryText);
-    if (distinct.length === 0) return { codes: [], hasMore: false };
-    const tokens = distinct.slice(0, MAX_QUERY_TERMS);
-    const unapplied = distinct.length - tokens.length;
-    const phrases = this.ftsPhrases(tokens);
-    // `ftsPhrases` keeps the first token, and `tokens` is non-empty, so `phrases` is too.
-    const match = toFtsMatch(phrases) as string;
-
-    // Code-level filters, applied identically to both tiers.
-    const cFilter: string[] = [];
-    const cParams: unknown[] = [];
-    if (filters.system) {
-      cFilter.push('c.system = ?');
-      cParams.push(filters.system);
-    }
-    if (filters.billableOnly) {
-      // The SQL form of isBillableNow(): a row carrying a termination date is
-      // billable through that date, whatever the build-date flag says.
-      cFilter.push('((c.terminated IS NULL AND c.billable = 1) OR c.terminated >= ?)');
-      cParams.push(todayYyyymmdd());
-    }
-    if (filters.chapter) {
-      cFilter.push('c.chapter = ?');
-      cParams.push(filters.chapter);
-    }
-    const cWhere = cFilter.length > 0 ? ` AND ${cFilter.join(' AND ')}` : '';
-
-    // Whether the search can reach a system matched on `long_desc` alone. When the
-    // `system` filter rules those out, neither tier gains a restriction.
-    const scopeHasLongDescOnly = !filters.system || LONG_DESC_ONLY_SYSTEMS.includes(filters.system);
-    const ftsLongDescOnly = scopeHasLongDescOnly
-      ? ` AND (c.system NOT IN (${LONG_DESC_ONLY_SQL}) OR f.rowid IN (SELECT rowid FROM codes_fts WHERE codes_fts MATCH ?))`
-      : '';
-    const ftsParams = scopeHasLongDescOnly
-      ? [match, ...cParams, toFtsMatch(phrases, 'long_desc')]
-      : [match, ...cParams];
-
-    // Substring tier: every token must appear as a LIKE substring (AND semantics,
-    // mirroring the FTS tier). LIKE wildcards in the token are escaped so `%`/`_`
-    // match literally — same guard as the RxNorm name crosswalk. A token with no
-    // pattern (see likeSubstring) is a substring of no row, so the tier adds none and
-    // the FTS tier answers alone, as it does for that token's shorter spellings.
-    const patterns = tokens.map(likeSubstring);
-    const substringTier = !patterns.includes(null);
-    const shortDescLike = scopeHasLongDescOnly
-      ? `(c.system NOT IN (${LONG_DESC_ONLY_SQL}) AND c.short_desc LIKE ? ESCAPE '\\')`
-      : "c.short_desc LIKE ? ESCAPE '\\'";
-    const likeClause = substringTier
-      ? balancedAnd(tokens.map(() => `(c.long_desc LIKE ? ESCAPE '\\' OR ${shortDescLike})`))
-      : 'FALSE';
-    const likeParams = substringTier ? patterns.flatMap((pattern) => [pattern, pattern]) : [];
-
-    // The FTS tier is materialized once (bm25 is computed where MATCH is in scope),
-    // then reused for the tier-1 dedup so the substring arm carries only rows the
-    // prefix match didn't already return.
-    const sql = `WITH fts AS MATERIALIZED (
-        SELECT c.*, bm25(codes_fts) AS ord
-          FROM codes_fts f
-          JOIN codes c ON c.system = f.system AND c.code = f.code
-          WHERE codes_fts MATCH ?${cWhere}${ftsLongDescOnly}
-      )
-      SELECT *, 0 AS tier FROM fts
-      UNION ALL
-      SELECT c.*, NULL AS ord, 1 AS tier
-        FROM codes c
-        WHERE ${likeClause}${cWhere}
-          AND NOT EXISTS (SELECT 1 FROM fts WHERE fts.system = c.system AND fts.code = c.code)
-      ORDER BY tier, ord, system, code`;
-
-    const { rows, hasMore } = this.fetchPage(sql, [...ftsParams, ...likeParams, ...cParams], {
+    const plan = searchSql(this.db, queryText, filters, {
+      phrases: (tokens) => this.ftsPhrases(tokens),
+      withinWordLimit: (tokens) => this.withinWordLimit(tokens),
+    });
+    if (!plan) return { codes: [], hasMore: false };
+    const { rows, hasMore } = fetchPage(this.db, plan.sql, plan.params, {
       offset: filters.offset ?? 0,
       limit: filters.limit,
     });
     return {
-      codes: rows.map((r) => CodeIndexService.decode(CodeIndexService.toCodeRow(r))),
+      codes: rows.map((r) => ({
+        ...CodeIndexService.decode(CodeIndexService.toCodeRow(r)),
+        ...(typeof r.matched_term === 'string' && { matchedTerm: r.matched_term }),
+      })),
       hasMore,
-      ...(unapplied > 0 ? { unappliedTerms: unapplied } : {}),
+      ...(plan.unappliedTerms && { unappliedTerms: plan.unappliedTerms }),
     };
+  }
+
+  /** Explain a chapter that no row in scope carries, independently of the other filters. */
+  chapterGuidance(chapter: string, system?: SystemId): string | undefined {
+    return chapterGuidance(this.db, chapter, system);
   }
 
   /**
@@ -970,10 +887,28 @@ export class CodeIndexService {
       // medcode_get_code and medcode_map_codes use, so all three name a value as a
       // decoded or a well-formed-but-unmapped NDC alike.
       const ndcWhyNot = this.ndcWhyNot(trimmed);
+      const holders = system ? this.systemsHolding(trimmed) : [];
+      const section = system === 'ICD10PCS' ? this.pcsSectionNote(trimmed) : null;
+      const detail =
+        ndcWhyNot || holders.length || section ? null : this.explainCodeMiss(trimmed, system);
+      if (detail?.kind === 'history') {
+        return {
+          kind: 'resolved',
+          result: {
+            system: detail.system,
+            code: detail.code,
+            status: 'terminated',
+            lastValidDate: null,
+            whyNot: detail.message,
+            ...(detail.replacedBy ? { replacedBy: detail.replacedBy } : {}),
+          },
+        };
+      }
       const whyNot =
         ndcWhyNot ??
+        detail?.message ??
         (system
-          ? this.explicitSystemMiss(trimmed, system)
+          ? this.explicitSystemMiss(trimmed, system, holders, section)
           : this.autoDetectedMiss(trimmed, shapes));
       return {
         kind: 'resolved',
@@ -983,6 +918,7 @@ export class CodeIndexService {
           status: 'unknown',
           lastValidDate: null,
           ...(ndcWhyNot ? { ndc: true as const } : {}),
+          ...(detail?.recovery ? { recovery: detail.recovery } : {}),
           whyNot: withVCodeGuidance(whyNot, trimmed),
         },
       };
@@ -1022,6 +958,16 @@ export class CodeIndexService {
         },
       };
     }
+    if (row.effective && row.effective > today) {
+      return {
+        kind: 'resolved',
+        result: {
+          ...base,
+          status: 'valid_not_billable',
+          whyNot: `Not yet effective. The first valid date is ${formatDate(row.effective)}.`,
+        },
+      };
+    }
     if (CodeIndexService.isHeader(row)) {
       return {
         kind: 'resolved',
@@ -1038,19 +984,26 @@ export class CodeIndexService {
     if (!SYSTEM_TRAITS[row.system].billing) {
       return { kind: 'resolved', result: { ...base, status: 'valid' } };
     }
-    if (isBillableNow(row, today)) {
-      // A termination date not yet passed leaves the code billable, with the date disclosed.
+    if (row.system === 'HCPCS' && row.chapter === 'MODIFIER') {
       return {
         kind: 'resolved',
         result: {
           ...base,
-          status: 'valid_billable',
-          ...(row.terminated
-            ? {
-                whyNot: `Scheduled for termination — its last valid date is ${formatDate(row.terminated)}; not valid for claims after that date.`,
-              }
-            : {}),
+          status: 'valid_not_billable',
+          whyNot: `Report this modifier with a procedure code. It cannot be billed alone.${base.lastValidDate ? ` Its last valid date is ${base.lastValidDate}.` : ''}`,
         },
+      };
+    }
+    if (isBillableNow(row, today)) {
+      // A scheduled end, or a split into more specific codes, leaves the code billable until its date.
+      const whyNot = row.terminated
+        ? `Scheduled for termination — its last valid date is ${formatDate(row.terminated)}; not valid for claims after that date.`
+        : row.headerFrom
+          ? `Becomes a non-billable category/header on ${formatDate(row.headerFrom)}. Submit a more specific child code from that date.`
+          : undefined;
+      return {
+        kind: 'resolved',
+        result: { ...base, status: 'valid_billable', ...(whyNot ? { whyNot } : {}) },
       };
     }
     return {
@@ -1064,19 +1017,13 @@ export class CodeIndexService {
     };
   }
 
-  /**
-   * The miss with no `system`. `resolveSystems` has already searched every bundled
-   * system, so nothing holds the value; the miss names every system whose shape it
-   * fits, since naming one would report a single guess as the system searched — a
-   * 7-digit integer is both an RXCUI and an ICD-10-PCS shape. A value in ICD-10-CM
-   * display form is named against ICD-10-CM alone, as `resolveSystems` prefers it
-   * among holders: `E11.99` is no HCPCS code, though `E1199` is HCPCS-shaped. An
-   * RXCUI-shaped value is a likely CPT / HCPCS Level I code and gets the
-   * out-of-scope sentence. A value in ICD-9-CM form fits no shape
-   * ({@link detectSystems}), so it lands on the no-shape lead, with {@link ICD9CM_NOTE}.
-   */
+  /** After ruling out current holders, NDCs and PCS sections, explain a miss consistently across tools. */
+  explainCodeMiss(trimmed: string, system?: SystemId) {
+    return explainMiss(this.db, trimmed, system, this);
+  }
+
+  /** Shape is only a hint. A dotted CM code names CM alone even if the storage key fits HCPCS. */
   private autoDetectedMiss(trimmed: string, shapes: SystemId[]): string {
-    if (shapes.includes('RXNORM')) return this.bareIntegerMiss(trimmed, shapes);
     if (shapes.includes('ICD10CM') && isIcd10cmDisplayForm(trimmed)) {
       return `${noMatch('ICD10CM', trimmed)} in the bundled release.`;
     }
@@ -1085,53 +1032,27 @@ export class CodeIndexService {
     return isIcd9cmForm(trimmed) ? `${noShape} ${ICD9CM_NOTE}` : noShape;
   }
 
-  /**
-   * The miss for a bare integer no bundled system holds, naming the `shapes` it
-   * was searched as, with the out-of-scope sentence. If this build carries no
-   * RxNorm (hasRxNorm() false — e.g. a custom MEDCODE_DB_PATH), "No RxNorm concept
-   * matches X" would imply a populated table was searched, so RxNorm is left out of
-   * the searched systems and named as absent instead.
-   */
-  private bareIntegerMiss(trimmed: string, shapes: SystemId[]): string {
-    if (this.hasRxNorm()) return `${noMatch(shapes, trimmed)}. ${this.outOfScopeNote()}`;
-    const searched = shapes.filter((sys) => sys !== 'RXNORM');
-    return searched.length > 0
-      ? `${noMatch(searched, trimmed)} in the bundled release. ${this.outOfScopeNote()}`
-      : `${quoteValue(trimmed)} looks like an RxNorm RXCUI or a CPT / HCPCS Level I code. ${this.outOfScopeNote()}`;
-  }
-
-  /**
-   * The miss under an explicit `system`, which is authoritative for the choice but
-   * says nothing about the value's shape. A value another bundled system holds is
-   * named as that system's code, and an ICD-10-PCS section value missed under
-   * ICD10PCS as a section ({@link pcsSectionNote}). Of the values no system holds,
-   * one in ICD-9-CM form gets {@link ICD9CM_NOTE}, and only a bare integer the
-   * out-of-scope sentence — the rule medcode_map_codes and medcode_get_code apply;
-   * any other miss keeps the generic wording.
-   */
-  private explicitSystemMiss(trimmed: string, system: SystemId): string {
-    const holders = this.systemsHolding(trimmed).filter((sys) => sys !== system);
-    const section = system === 'ICD10PCS' ? this.pcsSectionNote(trimmed) : null;
+  private explicitSystemMiss(
+    trimmed: string,
+    system: SystemId,
+    holders: SystemId[],
+    section: string | null,
+  ): string {
     if (holders.length > 0) {
       const held = `${noMatch(system, trimmed)} — ${heldElsewhere(holders)} to check it there.`;
       return section ? `${held} ${section}` : held;
     }
     const generic = `${noMatch(system, trimmed)} in the bundled release.`;
     if (section) return `${generic} ${section}`;
-    if (isIcd9cmForm(trimmed)) return `${generic} ${ICD9CM_NOTE}`;
-    if (!isBareInteger(trimmed)) return generic;
-    return system === 'RXNORM'
-      ? this.bareIntegerMiss(trimmed, ['RXNORM'])
-      : `${generic} ${this.outOfScopeNote()}`;
+    return isIcd9cmForm(trimmed) ? `${generic} ${ICD9CM_NOTE}` : generic;
   }
 
   /**
-   * Crosswalk a value across systems or within a hierarchy. The hierarchy
-   * directions (`parents`/`children`), the RxNorm-backed drug directions, and the
-   * RxClass class directions all resolve here; the tool guards the drug directions
-   * on `hasRxNorm()` and the class directions on `hasClassLayer()` (graceful
-   * fallbacks for a build without those tables) before calling. `classType`
-   * narrows the class directions and is ignored by every other.
+   * Crosswalk a value across systems or within a hierarchy. Every direction
+   * resolves here. The tool guards the CMS directions on `cmsCrosswalk()`, the drug
+   * directions on `hasRxNorm()` and the class directions on `hasClassLayer()`
+   * (graceful fallbacks for a build without those tables) before calling.
+   * `classType` narrows the class directions and is ignored by every other.
    */
   mapCode(
     from: string,
@@ -1140,7 +1061,12 @@ export class CodeIndexService {
     page: Page = { offset: 0, limit: getServerConfig().maxResults },
     classType?: RxClassType,
   ): MapPage | { kind: 'ambiguous'; systems: SystemId[] } | { kind: 'source_not_found' } {
-    if (direction === 'parents' || direction === 'children') {
+    if (isCmsDirection(direction)) return mapCms(this.db, from, direction, page);
+    if (
+      direction === 'parents' ||
+      direction === 'children' ||
+      direction === 'billable_descendants'
+    ) {
       const { systems: present, alsoIn } = this.resolveSystems(from, system);
       const [sys] = present;
       if (!sys) return { kind: 'source_not_found' };
@@ -1152,48 +1078,58 @@ export class CodeIndexService {
       // hierarchy, and a caller who meant the other one gets nothing else to see.
       const disclosure = alsoIn.length > 0 ? { alsoIn } : {};
 
-      if (direction === 'children') {
-        // An empty page is past-the-end only when the code HAS children the
-        // offset skipped; a leaf's empty page must keep reading as "no children".
-        const { children, hasMore, pastEnd } = this.childrenOf(sys, code, page);
+      const hit = (target: DecodedCode): MapHit => ({
+        source: target.system,
+        system: target.system,
+        value: target.code,
+        ...(target.description ? { description: target.description } : {}),
+        billable: target.billable,
+        header: target.header,
+        addedDate: target.addedDate,
+        lastValidDate: target.lastValidDate,
+      });
+      const base = { kind: 'ok' as const, ...disclosure, resolvedSystem: sys };
+      if (direction === 'parents') {
+        const parent = this.parentOf(row);
         return {
-          kind: 'ok',
-          ...disclosure,
-          resolvedSystem: sys,
-          hasMore,
-          pastEnd,
-          hits: children.map((k) => ({
-            source: sys,
-            system: sys,
-            value: k.code,
-            ...(k.description ? { description: k.description } : {}),
-          })),
+          ...base,
+          hasMore: false,
+          hits: parent ? [hit(CodeIndexService.project(parent))] : [],
         };
       }
-      // parents — the single immediate parent parentOf derives, or no hits at a
-      // root (a category, a range bucket, a table row) and for RxNorm.
-      const parentRow = this.parentOf(row);
-      const parentDesc = parentRow ? (parentRow.longDesc ?? parentRow.shortDesc) : null;
+      if (direction === 'children') {
+        const { children, hasMore, pastEnd } = this.childrenOf(sys, code, page);
+        return { ...base, hasMore, pastEnd, hits: children.map(hit) };
+      }
+      if (sys === 'RXNORM') return { ...base, hasMore: false, hits: [] };
+
+      // HCPCS modifiers are under MODIFIER, never their first letter.
+      const bounds = sys === 'HCPCS' ? 'c.parent = ?' : 'c.code > ? AND c.code < ?';
+      const keys = sys === 'HCPCS' ? [code] : [code, prefixUpperBound(code)];
+      const filter = billablePredicate(todayYyyymmdd(), this.db);
+      const sql = `SELECT c.* FROM codes c WHERE c.system = ? AND ${bounds} AND ${filter.sql} ORDER BY c.code`;
+      const params = [sys, ...keys, ...filter.params];
+      const { rows, hasMore } = fetchPage(this.db, sql, params, page);
+      const pastEnd = !rows.length && page.offset > 0 && hasAnyRow(this.db, sql, params);
+      const hasChildren =
+        !rows.length &&
+        !pastEnd &&
+        hasAnyRow(this.db, `SELECT 1 FROM codes c WHERE c.system = ? AND ${bounds}`, [
+          sys,
+          ...keys,
+        ]);
       return {
-        kind: 'ok',
-        ...disclosure,
-        resolvedSystem: sys,
-        hasMore: false,
-        hits: parentRow
-          ? [
-              {
-                source: sys,
-                system: sys,
-                value: displayCode(sys, parentRow.code),
-                ...(parentDesc ? { description: parentDesc } : {}),
-              },
-            ]
-          : [],
+        ...base,
+        hasMore,
+        pastEnd,
+        hasChildren,
+        hits: rows.map((raw) => hit(CodeIndexService.project(CodeIndexService.toCodeRow(raw)))),
       };
     }
 
     if (direction === 'rxcui_to_classes') return this.classesOf(from, page, classType);
     if (direction === 'class_to_rxcuis') return this.membersOf(from, page, classType);
+    if (direction === 'name_to_classes') return this.classNames.search(from, page, classType);
 
     // Drug directions — RxNorm-backed. The tool short-circuits these with
     // `direction_unavailable` only when the RxNorm tables are absent from the
@@ -1247,12 +1183,13 @@ export class CodeIndexService {
         JOIN rxclass_class k ON k.class_type = r.class_type AND k.class_id = r.class_id
        WHERE r.pick = 1`;
     const params = [rxcui, ...typeParams, rxcui, ...typeParams];
-    const { rows, hasMore } = this.fetchPage(
+    const { rows, hasMore } = fetchPage(
+      this.db,
       `${sql} ORDER BY ${classTypeOrder('r.class_type')}, k.class_name, r.class_id, r.source, r.relation`,
       params,
       page,
     );
-    const pastEnd = rows.length === 0 && page.offset > 0 && this.hasAnyRow(sql, params);
+    const pastEnd = rows.length === 0 && page.offset > 0 && hasAnyRow(this.db, sql, params);
     // An empty result is only an unmapped source when the RXCUI is not a bundled
     // concept: a brand name, or a concept no bundled source classifies, resolves.
     const source = rows.length === 0 && !pastEnd ? this.getRow(rxcui, 'RXNORM') : null;
@@ -1298,7 +1235,8 @@ export class CodeIndexService {
         FROM rxclass_edge e
         JOIN codes c ON c.system = 'RXNORM' AND c.code = e.rxcui
        WHERE e.class_id = ?${typeFilter}`;
-    const { rows, hasMore } = this.fetchPage(
+    const { rows, hasMore } = fetchPage(
+      this.db,
       `${sql} ORDER BY ${classTypeOrder('e.class_type')}, length(e.rxcui), e.rxcui, e.source, e.relation`,
       params,
       page,
@@ -1308,7 +1246,7 @@ export class CodeIndexService {
       resolvedSystem: null,
       sourceClasses,
       hasMore,
-      pastEnd: rows.length === 0 && page.offset > 0 && this.hasAnyRow(sql, params),
+      pastEnd: rows.length === 0 && page.offset > 0 && hasAnyRow(this.db, sql, params),
       hits: rows.map((r) => ({
         source: r.source as string,
         system: 'RXNORM' as const,
@@ -1339,14 +1277,9 @@ export class CodeIndexService {
    * The schema is read first, since counting rows in a missing table would throw.
    */
   hasClassLayer(): boolean {
-    const tables = this.db
-      .query(
-        `SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN (${RXCLASS_TABLES.map((t) => `'${t}'`).join(', ')})`,
-      )
-      .get() as { n: number };
     return (
-      tables.n === RXCLASS_TABLES.length &&
-      !!this.db.query('SELECT 1 AS hit FROM rxclass_edge LIMIT 1').get()
+      RXCLASS_TABLES.every((table) => hasTable(this.db, table)) &&
+      hasAnyRow(this.db, 'SELECT 1 FROM rxclass_edge', [])
     );
   }
 
@@ -1384,13 +1317,7 @@ export class CodeIndexService {
     };
   }
 
-  /**
-   * The sentence naming CPT / HCPCS Level I as out of scope, for a bare integer no
-   * bundled system holds — the shape every CPT code takes. medcode_check_code,
-   * medcode_map_codes, and medcode_get_code all word that miss with it; the
-   * variant depends on whether this build carries RxNorm, since a bare integer is
-   * otherwise also a candidate RXCUI.
-   */
+  /** Conditional exclusion on a miss shaped like CPT or HCPCS Level I. */
   outOfScopeNote(): string {
     return this.hasRxNorm()
       ? 'If this is a CPT or HCPCS Level I code, those are out of scope — this server bundles ICD-10-CM, ICD-10-PCS, HCPCS Level II, and RxNorm.'
@@ -1449,32 +1376,27 @@ export class CodeIndexService {
     const value = from.trim();
     switch (direction) {
       case 'name_to_rxcui': {
-        // Escape LIKE wildcards in the user value so `%` / `_` / `\` match
-        // literally instead of acting as operators (an unescaped `%` would match
-        // every drug name). Bind the escaped term inside `%…%` and declare the
-        // escape char with ESCAPE; a name too long for that pattern matches no
-        // drug name (see likeSubstring). A broad substring can match tens of thousands
-        // of concepts, so this direction paginates. `ORDER BY length(code)` is not
-        // unique (many RXCUIs share a string length), so `, code` makes the total
-        // order deterministic — offset pages would otherwise skip or repeat rows.
-        // The name is `long_desc` alone: an RxNorm row's `short_desc` is its term
-        // type, which a name like "SBD" or "in" would otherwise match wholesale. The
-        // term type rides along from `chapter` as `conceptType`, since one name
-        // matches ingredients, combinations, and products alike.
-        const term = likeSubstring(value);
-        if (term === null) return { kind: 'source_not_found' };
-        const match = `system = 'RXNORM' AND long_desc LIKE ? ESCAPE '\\'`;
-        const { rows, hasMore } = this.fetchPage(
+        const patterns = drugNamePatterns(value);
+        if (!patterns.length) return { kind: 'source_not_found' };
+        const names = patterns
+          .map((pattern) =>
+            pattern.includes('/') && !pattern.includes(' / ')
+              ? "replace(long_desc, ' / ', '/') LIKE ? ESCAPE '\\'"
+              : "long_desc LIKE ? ESCAPE '\\'",
+          )
+          .join(' OR ');
+        const match = `system = 'RXNORM' AND (${names})`;
+        const { rows, hasMore } = fetchPage(
+          this.db,
           `SELECT code, long_desc, chapter FROM codes
              WHERE ${match}
              ORDER BY length(code), code`,
-          [term],
+          patterns,
           page,
         );
-        // An empty page is only an unmapped source when the name matches nothing
-        // at any offset; past the last page it is a successful empty result.
         const pastEnd =
-          rows.length === 0 && this.hasAnyRow(`SELECT 1 AS hit FROM codes WHERE ${match}`, [term]);
+          rows.length === 0 &&
+          hasAnyRow(this.db, `SELECT 1 AS hit FROM codes WHERE ${match}`, patterns);
         if (rows.length === 0 && !pastEnd) return { kind: 'source_not_found' };
         return {
           kind: 'ok',
@@ -1528,7 +1450,8 @@ export class CodeIndexService {
         // tops out near 3,500 for one RXCUI), so this direction paginates like the
         // drug-name crosswalk. `ORDER BY ndc` is a total order over the returned
         // column, so offset pages neither skip nor repeat a package.
-        const { rows, hasMore } = this.fetchPage(
+        const { rows, hasMore } = fetchPage(
+          this.db,
           'SELECT ndc FROM ndc_map WHERE rxcui = ? ORDER BY ndc',
           [rxcui],
           page,
@@ -1539,10 +1462,11 @@ export class CodeIndexService {
         // and an RXCUI absent from the index.
         const pastEnd =
           rows.length === 0 &&
-          this.hasAnyRow('SELECT 1 AS hit FROM ndc_map WHERE rxcui = ?', [rxcui]);
-        if (rows.length === 0 && !pastEnd && !this.getRow(rxcui, 'RXNORM'))
-          return { kind: 'source_not_found' };
+          hasAnyRow(this.db, 'SELECT 1 AS hit FROM ndc_map WHERE rxcui = ?', [rxcui]);
+        const source = !rows.length && !pastEnd ? this.getRow(rxcui, 'RXNORM') : null;
+        if (!rows.length && !pastEnd && !source) return { kind: 'source_not_found' };
         return {
+          ...(source?.chapter ? { sourceConceptType: source.chapter } : {}),
           kind: 'ok',
           resolvedSystem: 'RXNORM',
           hasMore,
@@ -1550,50 +1474,13 @@ export class CodeIndexService {
           hits: rows.map((r) => ({ source: 'NDC', system: null, value: r.ndc as string })),
         };
       }
+      case 'rxcui_to_products':
       case 'rxcui_to_ingredients':
       case 'rxcui_to_brands': {
         const rxcui = rxcuiOf(value);
-        if (rxcui === null) return { kind: 'source_not_found' };
-        const source = this.getRow(rxcui, 'RXNORM');
+        const source = rxcui === null ? null : this.getRow(rxcui, 'RXNORM');
         if (!source) return { kind: 'source_not_found' };
-
-        const rel = direction === 'rxcui_to_ingredients' ? 'has_ingredient' : 'has_tradename';
-        const throughProducts =
-          direction === 'rxcui_to_brands' &&
-          (source.chapter === 'IN' || source.chapter === 'PIN' || source.chapter === 'MIN');
-        // The bundle contains product relationships. Follow the ingredient edge
-        // in reverse and deduplicate brands shared by several linked products.
-        const targets = throughProducts
-          ? `SELECT DISTINCT brand.target, brand.target_type
-               FROM rxnorm_rel ingredient
-               JOIN rxnorm_rel brand ON brand.rxcui = ingredient.rxcui
-              WHERE ingredient.target = ? AND brand.rel = ? AND ingredient.rel = 'has_ingredient'`
-          : 'SELECT target, target_type FROM rxnorm_rel WHERE rxcui = ? AND rel = ?';
-        // The edge carries the target's term type. Its name comes from the concept row.
-        const rows = this.db
-          .query(
-            `SELECT r.target, r.target_type, c.long_desc
-               FROM (${targets}) r
-               LEFT JOIN codes c ON c.system = 'RXNORM' AND c.code = r.target
-              ORDER BY r.target`,
-          )
-          .all(rxcui, rel) as {
-          long_desc: string | null;
-          target: string;
-          target_type: string | null;
-        }[];
-        return {
-          kind: 'ok',
-          resolvedSystem: 'RXNORM',
-          hasMore: false,
-          hits: rows.map((r) => ({
-            source: throughProducts ? 'has_ingredient / has_tradename' : rel,
-            system: 'RXNORM' as const,
-            value: r.target,
-            ...(r.long_desc ? { description: r.long_desc } : {}),
-            ...(r.target_type ? { conceptType: r.target_type } : {}),
-          })),
-        };
+        return relatedDrugs(this.db, source, direction, page);
       }
       default:
         return { kind: 'source_not_found' };
@@ -1605,11 +1492,18 @@ export class CodeIndexService {
     return DRUG_DIRECTIONS.includes(direction);
   }
 
+  /** CMS package files have a separate effective quarter from the HCPCS code set. */
+  cmsCrosswalk() {
+    return cmsCrosswalk(this.db);
+  }
+
+  /** ICD-10-CM tabular instructions for a resolved storage code, if indexed. */
+  notesFor(code: string) {
+    return cmNotes(this.db, code);
+  }
+
   /**
-   * Browse a system's hierarchy. With no `node`: top-level entries (3-char
-   * ICD-10-CM categories grouped by chapter letter, HCPCS range buckets, PCS
-   * section axis values). With a `node`: that node's children — for ICD-10-PCS,
-   * the valid next-position axis values rather than prefix children. A node in
+   * Browse from CM chapters, HCPCS range buckets or PCS sections. A node in
    * ICD-9-CM form names no node in any system ({@link systemsHolding}), so it is
    * `unknown_node`, named as ICD-9-CM's, never walked as the code its characters
    * spell undotted; RxNorm, which has no hierarchy to look a node up in, keeps its
@@ -1620,7 +1514,7 @@ export class CodeIndexService {
     node: string | undefined,
     page: Page,
   ):
-    | { kind: 'codes'; codes: DecodedCode[]; hasMore: boolean }
+    | { kind: 'codes'; codes: BrowseCode[]; hasMore: boolean; legacy?: boolean }
     | { kind: 'axes'; axes: PcsAxisRow[]; hasMore: boolean }
     | { kind: 'unknown_node'; reason?: string } {
     if (node && system !== 'RXNORM' && isIcd9cmForm(node)) {
@@ -1642,18 +1536,28 @@ export class CodeIndexService {
       return { kind: 'codes', codes: [], hasMore: false };
     }
 
+    if (system === 'ICD10CM' && (!node || node.includes('-'))) {
+      const navigation = cmNavigation(this.db, node, page, (code) => {
+        const row = this.getRow(code, 'ICD10CM');
+        if (!row) throw new Error('The ICD-10-CM tabular index and code list disagree.');
+        return CodeIndexService.project(row);
+      });
+      if (navigation) return navigation;
+    }
     if (!node) {
-      // Top level: codes with no parent (roots). For ICD10CM these are 3-char
+      // Top level: codes with no parent (roots). For legacy ICD10CM these are 3-char
       // categories; for HCPCS the single-letter range buckets (if seeded) or the
       // distinct chapters. `ORDER BY code` is unique (the table primary key), so
       // the page is deterministic and offset/limit walk it cleanly.
-      const { rows, hasMore } = this.fetchPage(
+      const { rows, hasMore } = fetchPage(
+        this.db,
         'SELECT * FROM codes WHERE system = ? AND parent IS NULL ORDER BY code',
         [system],
         page,
       );
       return {
         kind: 'codes',
+        ...(system === 'ICD10CM' ? { legacy: true } : {}),
         codes: rows.map((r) => CodeIndexService.decode(CodeIndexService.toCodeRow(r))),
         hasMore,
       };
@@ -1666,12 +1570,8 @@ export class CodeIndexService {
   }
 
   /**
-   * PCS axis browse. Only the position-1 Section axis is baked into `pcs_axes`
-   * (positions 2-7 are context-dependent on the full preceding axis path and a
-   * flat table can't represent them without storing wrong meanings — see
-   * `parseIcd10pcsAxes`). So the top level (no node) returns the 17 Sections;
-   * a partial code asks for a deeper position, which has no rows — the caller
-   * gets an explicit notice (handled in the tool), not silent-empty or wrong data.
+   * PCS sections and section-specific second axes lead into table rows and
+   * complete codes. Later labels depend on more than the table prefix.
    * A complete 7-character code that exists likewise has no deeper axis to browse,
    * so it too returns empty axes — distinguished from a code absent from the index,
    * which is `unknown_node`, as is a node outside the PCS axis alphabet and a node
@@ -1681,6 +1581,7 @@ export class CodeIndexService {
     node: string | undefined,
     page: Page,
   ):
+    | { kind: 'codes'; codes: DecodedCode[]; hasMore: boolean }
     | { kind: 'axes'; axes: PcsAxisRow[]; hasMore: boolean }
     | { kind: 'unknown_node'; reason?: string } {
     const partial = node ? storageCode(node) : '';
@@ -1720,10 +1621,32 @@ export class CodeIndexService {
         reason: `No ICD-10-PCS code in this release begins with ${quoteValue(node)} — each axis position is only valid in the context of the values that precede it, so most character combinations are not real paths.`,
       };
     }
-    const position = partial.length + 1; // next axis position to enumerate
-    const { rows, hasMore } = this.fetchPage(
-      'SELECT position, value, meaning FROM pcs_axes WHERE position = ? ORDER BY value',
-      [position],
+    if (partial.length >= ICD10PCS_TABLE_ROW_LENGTH) {
+      const { children, hasMore } = this.childrenOf('ICD10PCS', partial, page);
+      return { kind: 'codes', codes: children, hasMore };
+    }
+    if (partial.length === 2) {
+      const { rows, hasMore } = fetchPage(
+        this.db,
+        `SELECT * FROM codes WHERE system = 'ICD10PCS' AND code >= ? AND code < ? AND length(code) = ? ORDER BY code`,
+        [partial, prefixUpperBound(partial), ICD10PCS_TABLE_ROW_LENGTH],
+        page,
+      );
+      return {
+        kind: 'codes',
+        codes: rows.map((r) => CodeIndexService.project(CodeIndexService.toCodeRow(r))),
+        hasMore,
+      };
+    }
+    if (partial && !hasTable(this.db, 'pcs_second_axis')) {
+      return { kind: 'axes', axes: [], hasMore: false };
+    }
+    const { rows, hasMore } = fetchPage(
+      this.db,
+      partial
+        ? 'SELECT 2 AS position, value, meaning FROM pcs_second_axis WHERE section = ? ORDER BY value'
+        : 'SELECT position, value, meaning FROM pcs_axes WHERE position = 1 ORDER BY value',
+      partial ? [partial] : [],
       page,
     );
     return {
@@ -1750,6 +1673,20 @@ export class CodeIndexService {
         "SELECT 1 AS hit FROM codes WHERE system = 'ICD10PCS' AND code >= ? AND code < ? LIMIT 1",
       )
       .get(prefix, prefixUpperBound(prefix));
+  }
+
+  /** Warn about expired data once per relevant system, including a scoped miss. */
+  releaseNotice(systems: readonly string[] = SYSTEM_IDS): string {
+    const today = formatDate(todayYyyymmdd());
+    return this.listSystems()
+      .flatMap(({ system, releaseId, effectiveEnd }) =>
+        systems.includes(system) && effectiveEnd && today > effectiveEnd
+          ? [
+              `${releaseId} ended on ${effectiveEnd}. Check a newer release for changes after that date.`,
+            ]
+          : [],
+      )
+      .join(' ');
   }
 
   /** Provenance for every bundled system. */
@@ -1787,115 +1724,6 @@ export class CodeIndexService {
  */
 function prefixUpperBound(prefix: string): string {
   return prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
-}
-
-/**
- * U+0000 is the one character that breaks the FTS5 query path. FTS5 re-parses its
- * `MATCH` argument as a miniature query language, and an embedded NUL terminates
- * that parse (`SQLiteError: unterminated string`) — while every other C0 control
- * passes through as ordinary token text, and the plain `=` / `LIKE` binds elsewhere
- * in this service are unaffected (SQLite treats a bound value as opaque bytes).
- * Normalizing it to a token separator here, next to the FTS operator characters,
- * keeps a query like `diabetes\u0000neuropathy` a useful two-token search; rejecting
- * the whole query at the schema boundary would throw that search away instead.
- */
-const NUL = '\u0000';
-
-/**
- * The most distinct terms one search applies ({@link tokenizeQuery} counts a repeated
- * term once): a longer query runs its first this many, and the result counts the rest
- * as `unappliedTerms`, so the work a single search asks of the index stays bounded.
- */
-export const MAX_QUERY_TERMS = 1_000;
-
-/**
- * Tokenize free user text the way both search tiers consume it: lowercase, strip
- * FTS5 operator characters and {@link NUL}, split on whitespace, drop empties, and
- * keep each distinct token once, where it first appears — a repeated token is the
- * same predicate in both tiers, so a query ranks as it would with each token once.
- * Shared by {@link toFtsMatch} (the prefix tier) and the substring tier's LIKE
- * patterns so the two tiers tokenize identically and stay in lockstep.
- */
-export function tokenizeQuery(text: string): string[] {
-  const tokens = text
-    .toLowerCase()
-    .replaceAll(NUL, ' ')
-    .replace(/["()*:^-]/g, ' ')
-    .split(/\s+/)
-    .map((t) => t.trim())
-    .filter((t) => t.length > 0);
-  return [...new Set(tokens)];
-}
-
-/**
- * Translate query tokens ({@link tokenizeQuery}) into a safe FTS5 MATCH expression.
- * ANDs prefix-matched tokens so "diabetic neuropathy" requires both stems. With
- * `column`, every token is restricted to that `codes_fts` column. Returns null when
- * there is no token (caller treats that as an empty result, not an error).
- */
-export function toFtsMatch(tokens: readonly string[], column?: 'long_desc'): string | null {
-  if (tokens.length === 0) return null;
-  // Quote each token (defuses any residual special handling) and prefix-match.
-  const filter = column ? `${column} : ` : '';
-  return tokens.map((t) => `${filter}"${t}"*`).join(' AND ');
-}
-
-/**
- * SQL `terms` joined by AND as a balanced tree, so the expression's depth grows with
- * the log of the term count rather than with the count, as a flat `a AND b AND …`
- * chain's does — SQLite caps an expression tree's depth. The tree lists the terms
- * left to right, so their `?` parameters bind in the order a flat join would.
- * `terms` is non-empty.
- */
-function balancedAnd(terms: readonly string[]): string {
-  if (terms.length === 1) return terms.join('');
-  const mid = Math.ceil(terms.length / 2);
-  return `(${balancedAnd(terms.slice(0, mid))} AND ${balancedAnd(terms.slice(mid))})`;
-}
-
-/**
- * Escape SQL LIKE wildcards (`%`, `_`) and the escape char (`\`) in a
- * user-supplied substring so it matches literally inside a `LIKE '%…%'` pattern.
- * Pair with `ESCAPE '\'` in the query. Without this a value like `%` would match
- * every row; `_` would match any single character.
- */
-export function escapeLike(value: string): string {
-  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
-}
-
-/**
- * The longest `LIKE` pattern SQLite runs, in UTF-8 bytes: its default
- * `SQLITE_MAX_LIKE_PATTERN_LENGTH`, which the `bun:sqlite` and `better-sqlite3` builds
- * both keep. A longer pattern fails the statement ("LIKE or GLOB pattern too complex").
- */
-const LIKE_PATTERN_MAX_BYTES = 50_000;
-
-/**
- * The `LIKE '%…%'` pattern that matches `value` literally as a substring (pair with
- * `ESCAPE '\'`), or null when SQLite would refuse it. Null is a definite no-match: the
- * escapes at most double a value, so a refused pattern holds a value of at least 25,000
- * bytes, and no stored description or drug name comes near that length.
- */
-function likeSubstring(value: string): string | null {
-  const pattern = `%${escapeLike(value)}%`;
-  return Buffer.byteLength(pattern, 'utf8') > LIKE_PATTERN_MAX_BYTES ? null : pattern;
-}
-
-/**
- * The lead of a not-found message under a named system, or the systems a value's
- * shape fits, naming each missed system by its label so every miss reads alike:
- * RxNorm misses a concept, the others a code (`No ICD-10-PCS code or RxNorm
- * concept matches …`). Shared by `checkCode`, medcode_get_code, and
- * medcode_map_codes; the value is quoted as {@link quoteValue} bounds it.
- */
-export function noMatch(systems: SystemId | readonly SystemId[], value: string): string {
-  const list = typeof systems === 'string' ? [systems] : systems;
-  const codeLabels = list.filter((sys) => sys !== 'RXNORM').map((sys) => SYSTEM_LABELS[sys]);
-  const nouns = [
-    ...(codeLabels.length > 0 ? [`${codeLabels.join(' or ')} code`] : []),
-    ...(list.includes('RXNORM') ? [`${SYSTEM_LABELS.RXNORM} concept`] : []),
-  ];
-  return `No ${nouns.join(' or ')} matches ${quoteValue(value)}`;
 }
 
 /**
@@ -1960,31 +1788,12 @@ function normalizedNote(normalized: string | null): string {
  * tool it was sent to.
  */
 export function unmappedNdcMessage(value: string, normalized: string | null): string {
-  return `${quoteValue(value)} is a valid NDC format but no bundled drug maps to it${normalizedNote(normalized)}.`;
+  return `${quoteValue(value)} is a valid NDC format but no bundled drug maps to it${normalizedNote(normalized)}. ${NDC_COVERAGE}`;
 }
 
-/** Today's UTC date as YYYYMMDD — the clock the build's HCPCS cutoff reads too. */
-function todayYyyymmdd(): string {
-  return new Date().toISOString().slice(0, 10).replaceAll('-', '');
-}
-
-/**
- * Whether a row is billable on `today` (YYYYMMDD). A row carrying a termination
- * date (HCPCS — the only system whose release has one) is billable through that
- * date, its last valid one, and not after: the stored `billable` flag is the build's
- * reading of the same rule on the build date, so it goes stale for a termination
- * that falls between the build and the call. Every other row keeps its flag.
- */
-function isBillableNow(row: CodeRow, today: string): boolean {
-  return row.terminated ? row.terminated >= today : row.billable === 1;
-}
-
-/** Format a YYYYMMDD storage date as YYYY-MM-DD; pass through anything else. */
-function formatDate(yyyymmdd: string): string {
-  return /^\d{8}$/.test(yyyymmdd)
-    ? `${yyyymmdd.slice(0, 4)}-${yyyymmdd.slice(4, 6)}-${yyyymmdd.slice(6, 8)}`
-    : yyyymmdd;
-}
+/** A missing package link says nothing about a package's regulatory status. */
+export const NDC_COVERAGE =
+  'The RxNorm index covers current packages only. A miss does not establish discontinuation.';
 
 // ─── Init / Accessor ────────────────────────────────────────────────────────
 

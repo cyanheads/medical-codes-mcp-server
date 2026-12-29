@@ -8,6 +8,7 @@
  * @module services/code-index/detect
  */
 
+import { isOverlong } from './echo.js';
 import { storageCode } from './schema.js';
 import type { SystemId } from './types.js';
 
@@ -47,9 +48,6 @@ export const ICD10PCS_PARTIAL_RE = /^[0-9A-HJ-NP-Z]+$/;
  */
 const HCPCS_RE = /^[A-V][0-9]{4}$/;
 
-/** RXCUI: a pure integer (RxNorm concept identifier). */
-const RXCUI_RE = /^[0-9]+$/;
-
 /**
  * An RXCUI as a caller may write it: digits, with dots allowed only before or
  * after them (`6809.` copied from the end of a sentence). Linear by construction:
@@ -67,15 +65,6 @@ const RXCUI_INPUT_RE = /^\.*[0-9]+\.*$/;
  */
 export function isRxcuiForm(rawCode: string): boolean {
   return RXCUI_INPUT_RE.test(rawCode.trim());
-}
-
-/**
- * Whether a raw value is a bare integer as the caller typed it — trimmed, but
- * with no dot stripped, so `432.39` is not one. Every CPT / HCPCS Level I code
- * the server cannot hold takes this shape, and so does every RXCUI.
- */
-export function isBareInteger(rawCode: string): boolean {
-  return RXCUI_RE.test(rawCode.trim());
 }
 
 /**
@@ -105,7 +94,7 @@ export function isIcd9cmForm(rawCode: string): boolean {
  * have one or two digits after the category, with the dot omitted in storage.
  * Unlike the exclusive forms above, these spellings never rule out a lookup.
  * Every HCPCS V code fits the broad shape, so on an HCPCS hit limit the warning
- * to the intersection with the October 2026 HCPCS file. Recheck on index refresh.
+ * to the intersection with the January 2027 HCPCS file. Recheck on index refresh.
  * @see https://www.cms.gov/medicare/coding/icd9providerdiagnosticcodes/downloads/icd-9-cm-v32-master-descriptions.zip
  */
 export function isPossibleIcd9cmVCode(raw: string, resolvedSystem?: SystemId | null): boolean {
@@ -180,7 +169,8 @@ const NDC_SEGMENT_WIDTHS: ReadonlySet<string> = new Set(['4-4-2', '5-3-2', '5-4-
  * (RxNav emits 11-digit). NDC is not a {@link SystemId} — it is an identifier the
  * server decodes to its RxNorm product (see `getByNdc`), so it is detected here
  * rather than in `detectSystems`. Returns the candidate 11-digit keys plus
- * whether the input is an UNAMBIGUOUS NDC.
+ * whether the input is an UNAMBIGUOUS NDC. Accept one optional printed NDC
+ * label and normalize common typographic dashes before checking widths.
  *
  * - **Hyphenated** `4-4-2` / `5-3-2` / `5-4-1` / `5-4-2`: the segment widths fix
  *   the 5-4-2 left-padding deterministically → one candidate, `unambiguous: true`
@@ -194,7 +184,11 @@ const NDC_SEGMENT_WIDTHS: ReadonlySet<string> = new Set(['4-4-2', '5-3-2', '5-4-
  * - Anything else → no candidates (not NDC-shaped).
  */
 export function ndcCandidates(rawCode: string): { candidates: string[]; unambiguous: boolean } {
-  const trimmed = rawCode.trim();
+  if (isOverlong(rawCode)) return { candidates: [], unambiguous: false };
+  const trimmed = rawCode
+    .trim()
+    .replace(/^ndc\s*[:#]?\s*/i, '')
+    .replace(/[\u2010-\u2015\u2212]/g, '-');
   const segs = trimmed.split('-');
 
   if (segs.length === 3 && segs.every((s) => /^[0-9]+$/.test(s))) {

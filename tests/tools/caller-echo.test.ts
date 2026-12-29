@@ -155,7 +155,7 @@ describe('medcode_get_code', () => {
       {
         code: '99999-8888-77',
         reason:
-          '"99999-8888-77" is a valid NDC format but no bundled drug maps to it (normalized 99999888877).',
+          '"99999-8888-77" is a valid NDC format but no bundled drug maps to it (normalized 99999888877). The RxNorm index covers current packages only. A miss does not establish discontinuation.',
       },
     ],
     [
@@ -210,7 +210,7 @@ describe('medcode_get_code', () => {
       {
         code: '99999888877',
         reason:
-          '"99999888877" is a valid NDC format but no bundled drug maps to it (normalized 99999888877).',
+          '"99999888877" is a valid NDC format but no bundled drug maps to it (normalized 99999888877). The RxNorm index covers current packages only. A miss does not establish discontinuation.',
       },
     ],
     [
@@ -539,15 +539,22 @@ describe('medcode_browse_hierarchy', () => {
     expect(at65.error?.message).toContain('(65 characters) was not looked up');
   });
 
-  it.each([
-    ['0DT', '"0DT" is an ICD-10-PCS table row: list the complete codes in it'],
-    ['0DTJ4ZZ', '"0DTJ4ZZ" is a complete 7-character ICD-10-PCS code'],
-  ])('names a padded ICD-10-PCS node %s trimmed in its notice', async (node, lead) => {
-    const r = await reply(browseHierarchyTool, { system: 'ICD10PCS', node: padded(node) });
-    expect(r.structured.notice).toContain(lead);
-    expect(readCommonMark(r.text)).toContain(lead);
+  it('walks a padded table without echoing its padding', async () => {
+    const r = await reply(browseHierarchyTool, { system: 'ICD10PCS', node: padded('0DT') });
+    expect(r.structured.codes).toMatchObject([{ code: '0DTJ0ZZ' }, { code: '0DTJ4ZZ' }]);
+    expect(readCommonMark(r.text)).toContain('0DTJ4ZZ');
     expect(longestRun(r.json, ' ')).toBeLessThan(64);
   });
+
+  it.each([['0DTJ4ZZ', '"0DTJ4ZZ" is a complete 7-character ICD-10-PCS code']])(
+    'names a padded ICD-10-PCS node %s trimmed in its notice',
+    async (node, lead) => {
+      const r = await reply(browseHierarchyTool, { system: 'ICD10PCS', node: padded(node) });
+      expect(r.structured.notice).toContain(lead);
+      expect(readCommonMark(r.text)).toContain(lead);
+      expect(longestRun(r.json, ' ')).toBeLessThan(64);
+    },
+  );
 
   it('keeps RxNorm’s empty answer for any node, logging the node cut', async () => {
     const ctx = createMockContext({ errors: browseHierarchyTool.errors });

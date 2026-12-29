@@ -69,6 +69,9 @@ describe('medcode_check_code on an RXCUI', () => {
       billable: null,
       whyNot: null,
       lastValidDate: null,
+      releaseId: 'RxNorm (current normalized set) (fixture)',
+      effectiveStart: null,
+      effectiveEnd: null,
     });
 
     const text = textOf(result);
@@ -365,6 +368,8 @@ describe('medcode_browse_hierarchy', () => {
           billable: null,
           header: false,
           chapter: 'IN',
+          addedDate: null,
+          lastValidDate: null,
         },
       ],
       axes: [],
@@ -373,7 +378,7 @@ describe('medcode_browse_hierarchy', () => {
       .flatMap((block) => (block.type === 'text' ? [block.text ?? ''] : []))
       .join('\n');
     expect(text).toContain(
-      '- **161** (RxNorm; billable: n/a, header: no · chapter IN): acetaminophen',
+      '- **161** (RxNorm; billable: n/a, header: no · chapter IN · addedDate: n/a, lastValidDate: n/a): acetaminophen',
     );
   });
 });

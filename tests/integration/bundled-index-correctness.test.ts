@@ -66,7 +66,7 @@ describe('system auto-detection against real overlaps', () => {
   // https://github.com/cyanheads/medical-codes-mcp-server/issues/29
   it('decodes the header rows the index materializes without an explicit system', async () => {
     // Every one of these is a real row browse and search hand back: the HCPCS
-    // letter bucket, and two of the 918 three-character ICD-10-PCS table rows.
+    // letter bucket, and two of the 920 three-character ICD-10-PCS table rows.
     const out = await getCodeTool.handler(
       getCodeTool.input.parse({ codes: ['J', '001', '00B'] }),
       createMockContext({ errors: getCodeTool.errors }),
@@ -125,22 +125,17 @@ describe('system auto-detection against real overlaps', () => {
 
   // https://github.com/cyanheads/medical-codes-mcp-server/issues/32
   describe('code strings the shape pass narrows past a second real member', () => {
-    // Derived from the shipped corpus, not hardcoded: every ICD-10-CM top-level
-    // category (all three characters, so all roots) that is ALSO an ICD-10-PCS
-    // table row. Only the ICD-10-CM pattern admits a 3-character letter+2-digit
+    // Derived from the shipped corpus, not hardcoded: every ICD-10-CM code that is
+    // ALSO an ICD-10-PCS row, which only three-character categories and tables are. Only the ICD-10-CM pattern admits a 3-character letter+2-digit
     // value, so these resolve single while a second real row sits behind them.
     let shared: string[] = [];
 
     beforeAll(async () => {
-      const svc = await ensureBundledIndex();
-      const roots: string[] = [];
-      for (let offset = 0; ; offset += 200) {
-        const page = svc.browse('ICD10CM', undefined, { offset, limit: 200 });
-        if (page.kind !== 'codes') break;
-        roots.push(...page.codes.map((entry) => entry.code));
-        if (!page.hasMore) break;
-      }
-      shared = roots.filter((code) => svc.getByCode(code, 'ICD10PCS').kind === 'found');
+      const rows = await bundledRows<{ code: string }>(
+        `SELECT cm.code FROM codes cm JOIN codes pcs ON pcs.system = 'ICD10PCS' AND pcs.code = cm.code
+          WHERE cm.system = 'ICD10CM' ORDER BY cm.code`,
+      );
+      shared = rows.map((row) => row.code);
     });
 
     it('finds the collision set the release actually carries', () => {
@@ -236,23 +231,15 @@ describe('system auto-detection against real overlaps', () => {
     let shared: string[] = [];
 
     beforeAll(async () => {
-      const svc = await ensureBundledIndex();
-      const top = svc.browse('HCPCS', undefined, { offset: 0, limit: 200 });
-      const buckets = top.kind === 'codes' ? top.codes.map((entry) => entry.code) : [];
-      const hcpcs: string[] = [];
-      for (const bucket of buckets) {
-        for (let offset = 0; ; offset += 200) {
-          const page = svc.browse('HCPCS', bucket, { offset, limit: 200 });
-          if (page.kind !== 'codes') break;
-          hcpcs.push(...page.codes.map((entry) => entry.code));
-          if (!page.hasMore) break;
-        }
-      }
-      shared = hcpcs.filter((code) => svc.getByCode(code, 'ICD10CM').kind === 'found');
+      const rows = await bundledRows<{ code: string }>(
+        `SELECT h.code FROM codes h JOIN codes cm ON cm.system = 'ICD10CM' AND cm.code = h.code
+          WHERE h.system = 'HCPCS' ORDER BY h.code`,
+      );
+      shared = rows.map((row) => row.code);
     });
 
     it('finds the collision set the release actually carries', () => {
-      expect(shared).toHaveLength(685);
+      expect(shared).toHaveLength(688);
       expect(shared).toEqual(expect.arrayContaining(['A0100', 'A0225', 'J0120']));
     });
 
@@ -639,8 +626,9 @@ describe('hierarchy algorithms', () => {
       browseHierarchyTool.input.parse({ system: 'ICD10PCS', node: '0D' }),
       partialCtx,
     );
-    expect(partial).toEqual({ kind: 'axes', codes: [], axes: [] });
-    expect(getEnrichment(partialCtx)?.notice).toMatch(/context-dependent/i);
+    expect(partial.kind).toBe('codes');
+    expect(partial.codes).toContainEqual(expect.objectContaining({ code: '0DT', header: true }));
+    expect(getEnrichment(partialCtx)?.notice).toBeUndefined();
   });
 
   // https://github.com/cyanheads/medical-codes-mcp-server/issues/24
@@ -678,17 +666,20 @@ describe('hierarchy algorithms', () => {
   });
 
   it('keeps every real partial prefix and complete code browsable', async () => {
-    // The guards are a narrowing, so what they must NOT reject is the load-bearing
-    // half: prefixes at each length keep their context-dependent-axis notice, and a
-    // complete existing code keeps the successful empty-axes result from #13.
+    // Every real prefix now returns the next axis or matching rows.
     for (const node of ['0', '0D', '0DT', '0DTJ', '0DTJ4', '0DTJ4Z', 'X', 'XW']) {
       const ctx = createMockContext({ errors: browseHierarchyTool.errors });
       const out = await browseHierarchyTool.handler(
         browseHierarchyTool.input.parse({ system: 'ICD10PCS', node }),
         ctx,
       );
-      expect(out).toEqual({ kind: 'axes', codes: [], axes: [] });
-      expect(getEnrichment(ctx)?.notice).toMatch(/context-dependent/i);
+      if (node.length === 1)
+        expect(out.axes).toContainEqual(expect.objectContaining({ position: 2 }));
+      else {
+        expect(out.kind).toBe('codes');
+        expect(out.codes.length).toBeGreaterThan(0);
+        expect(out.codes.every((row) => row.code.startsWith(node))).toBe(true);
+      }
     }
 
     const completeCtx = createMockContext({ errors: browseHierarchyTool.errors });
@@ -714,21 +705,21 @@ describe('release provenance and current-code status', () => {
     ).toEqual([
       {
         system: 'ICD10CM',
-        releaseId: 'ICD-10-CM FY2027',
+        releaseId: 'ICD-10-CM FY2027 (April update)',
         effectiveStart: '2026-10-01',
         effectiveEnd: '2027-09-30',
       },
       {
         system: 'ICD10PCS',
-        releaseId: 'ICD-10-PCS FY2027',
+        releaseId: 'ICD-10-PCS FY2027 (April update)',
         effectiveStart: '2026-10-01',
         effectiveEnd: '2027-09-30',
       },
       {
         system: 'HCPCS',
-        releaseId: 'HCPCS 2026 October',
-        effectiveStart: '2026-10-01',
-        effectiveEnd: '2026-12-31',
+        releaseId: 'HCPCS 2027 January',
+        effectiveStart: '2027-01-01',
+        effectiveEnd: '2027-03-31',
       },
       {
         system: 'RXNORM',
@@ -742,19 +733,16 @@ describe('release provenance and current-code status', () => {
   it('carries every row of the ICD-10 and HCPCS release files', async () => {
     const out = await listSystemsTool.handler(listSystemsTool.input.parse({}), createMockContext());
     const counts = Object.fromEntries(out.systems.map((s) => [s.system, s.codeCount]));
-    // ICD-10-CM: every line of icd10cm-order-2027.txt. ICD-10-PCS: every line of
-    // icd10pcs_order_2027.txt (79,256 codes + 918 table rows; the errata codes
-    // XW0U3CC and XW0U4CC are not in the published file). HCPCS: the 8,770 codes of
-    // HCPC2026_OCT_ANWEB_09232026.txt plus 17 letter buckets.
-    expect(counts).toMatchObject({ ICD10CM: 98_403, ICD10PCS: 80_174, HCPCS: 8_787 });
+    // HCPCS counts 8,929 procedures, 389 modifiers, 17 ranges and the modifier bucket.
+    expect(counts).toMatchObject({ ICD10CM: 98_405, ICD10PCS: 80_271, HCPCS: 9_336 });
   });
 
   // RxNorm + RxClass snapshot pins: these move with every RxNav and RxClass refetch.
   it('dates and counts the RxNorm layer by its RxNav snapshot', async () => {
     const out = await listSystemsTool.handler(listSystemsTool.input.parse({}), createMockContext());
     expect(out.systems.find((s) => s.system === 'RXNORM')).toMatchObject({
-      codeCount: 56_085,
-      builtAt: '2026-10-25T01:11:21.811Z',
+      codeCount: 56_266,
+      builtAt: '2026-12-29T14:48:30.203Z',
     });
   });
 
@@ -772,9 +760,7 @@ describe('release provenance and current-code status', () => {
     expect(out.whyNot).toMatch(/2025-12-31/);
   });
 
-  // Codes the FY2027 ICD-10 and October 2026 HCPCS releases added, removed, or
-  // reclassified. An ICD-10 code deleted from the order file is simply absent, so
-  // it answers unknown_code; only HCPCS keeps terminated rows with their date.
+  // Codes with no identified successor remain unknown after leaving the order file.
   it.each([
     ['C78.31', 'ICD10CM', 'valid_billable'], // added FY2027
     ['D69.1', 'ICD10CM', 'valid_header'], // billable in FY2026, a header in FY2027
@@ -806,9 +792,6 @@ describe('release provenance and current-code status', () => {
   it.each([
     ['S23.420A', 'ICD10CM'], // deleted FY2027
     ['X2KB317', 'ICD10PCS'], // deleted FY2027
-    // Added by the CMS FY2027 errata but absent from the published order file.
-    ['XW0U3CC', 'ICD10PCS'],
-    ['XW0U4CC', 'ICD10PCS'],
   ] as const)('answers %s, absent from the %s release, as unknown_code', async (code, system) => {
     const err = await caught(() =>
       checkCodeTool.handler(
@@ -894,8 +877,28 @@ describe('billing-system output, pinned on both surfaces', () => {
     async (code, system, structured, text) => {
       const result = await runToolContract(checkCodeTool, { code, ...(system ? { system } : {}) });
       expect(result.isError).toBeFalsy();
-      expect(result.structuredContent).toEqual(structured);
-      expect(formatText(result)).toBe(text);
+      const release =
+        structured.system === 'HCPCS'
+          ? {
+              releaseId: 'HCPCS 2027 January',
+              effectiveStart: '2027-01-01',
+              effectiveEnd: '2027-03-31',
+            }
+          : {
+              releaseId:
+                structured.system === 'ICD10CM'
+                  ? 'ICD-10-CM FY2027 (April update)'
+                  : 'ICD-10-PCS FY2027 (April update)',
+              effectiveStart: '2026-10-01',
+              effectiveEnd: '2027-09-30',
+            };
+      expect(result.structuredContent).toEqual({ ...structured, ...release });
+      expect(formatText(result)).toBe(
+        text.replace(
+          /\*\*lastValidDate:\*\* [^\n]+/,
+          `$&\n**Release:** ${release.releaseId} · ${release.effectiveStart} → ${release.effectiveEnd}`,
+        ),
+      );
     },
   );
 
@@ -981,7 +984,7 @@ describe('billing-system output, pinned on both surfaces', () => {
     );
   });
 
-  it('search_codes adds null dates to ICD-10-CM while browse_hierarchy retains its shape', async () => {
+  it('search_codes and browse_hierarchy carry null dates on ICD-10-CM rows no update dates', async () => {
     const search = await runToolContract(searchCodesTool, {
       query: 'type 2 diabetes mellitus without complications',
       system: 'ICD10CM',
@@ -1034,6 +1037,8 @@ describe('billing-system output, pinned on both surfaces', () => {
         billable: false,
         header: true,
         chapter: 'E',
+        addedDate: null,
+        lastValidDate: null,
       },
       {
         system: 'ICD10CM',
@@ -1043,6 +1048,8 @@ describe('billing-system output, pinned on both surfaces', () => {
         billable: false,
         header: true,
         chapter: 'E',
+        addedDate: null,
+        lastValidDate: null,
       },
     ]);
     expect(formatText(browse)).toBe(
@@ -1050,8 +1057,8 @@ describe('billing-system output, pinned on both surfaces', () => {
         '## Browse result (codes)',
         '',
         '### 2 child code(s)',
-        '- **E11.0** (ICD-10-CM; billable: no, header: yes · chapter E): Type 2 diabetes mellitus with hyperosmolarity',
-        '- **E11.1** (ICD-10-CM; billable: no, header: yes · chapter E): Type 2 diabetes mellitus with ketoacidosis',
+        '- **E11.0** (ICD-10-CM; billable: no, header: yes · chapter E · addedDate: n/a, lastValidDate: n/a): Type 2 diabetes mellitus with hyperosmolarity',
+        '- **E11.1** (ICD-10-CM; billable: no, header: yes · chapter E · addedDate: n/a, lastValidDate: n/a): Type 2 diabetes mellitus with ketoacidosis',
       ].join('\n'),
     );
   });
@@ -1094,6 +1101,10 @@ describe('RxNorm concepts in the shipped corpus', () => {
       billable: null,
       whyNot: null,
       lastValidDate: null,
+      // RxNorm publishes no validity window (#92).
+      releaseId: 'RxNorm (current normalized set)',
+      effectiveStart: null,
+      effectiveEnd: null,
     });
     const text = allText(result);
     expect(text).toContain('**Billable:** n/a');
@@ -1211,7 +1222,7 @@ describe('ndc_to_rxcui against the shipped NDC map', () => {
     '00777.3105.02',
     '00777*3105*02',
     '00777/3105/02',
-    'NDC 00777-3105-02',
+    'NDC NDC 00777-3105-02',
   ])('refuses %j, as get_code does', async (spelling) => {
     const mapped = await caught(() =>
       mapCodesTool.handler(
@@ -1292,7 +1303,7 @@ describe('RxNorm name matching against the shipped corpus', () => {
       aspirin.push(...page.hits.map((hit) => hit.value));
       cursor = getEnrichment(ctx)?.nextCursor as string | undefined;
     } while (cursor);
-    // 255 in the October 2026 RxNav snapshot, which retired 209823 [Equagesic].
+    // RxNav's December 2026 vocabulary includes these 255 aspirin names.
     expect(aspirin).toHaveLength(255);
     expect(aspirin.slice(0, 5)).toEqual(['611', '1191', '103863', '103954', '104474']);
     expect(aspirin.at(-1)).toBe('2734143');
@@ -1367,6 +1378,14 @@ describe('map_codes misses against the shipped corpus', () => {
       createMockContext({ errors: mapCodesTool.errors }),
     );
     expect(iron.resolvedSystem).toBe('RXNORM');
+  });
+
+  it('says no HCPCS code matches before offering an ICD-10-PCS prefix', async () => {
+    const response = await runToolContract(checkCodeTool, { code: 'B0200' });
+    const { error } = response.structuredContent as { error: { message: string } };
+    expect(error.message).toMatch(
+      /^No ICD-10-CM or HCPCS Level II code matches "B0200" in the bundled release\. Possible ICD-10-PCS prefix with 2 complete codes\./,
+    );
   });
 
   it('names a real package NDC as an NDC, never as a CPT code', async () => {
@@ -1527,8 +1546,8 @@ describe('ICD-10-PCS table rows against the shipped index', () => {
     const byTable = Map.groupBy(complete, (code) => code.slice(0, 3));
 
     it('covers every table and complete code', () => {
-      expect(tables).toHaveLength(918);
-      expect(complete).toHaveLength(79256);
+      expect(tables).toHaveLength(920);
+      expect(complete).toHaveLength(79351);
       expect([...byTable.keys()]).toEqual(tables);
     });
 
@@ -1602,9 +1621,14 @@ describe('ICD-10-PCS table rows against the shipped index', () => {
         browseHierarchyTool.input.parse({ system: 'ICD10PCS', node }),
         ctx,
       );
-      expect(out).toEqual({ kind: 'axes', codes: [], axes: [] });
-      expect(getEnrichment(ctx)?.notice).not.toMatch(/axis breakdown/);
-      expect(getEnrichment(ctx)?.notice).toContain('medcode_map_codes');
+      if (node.length === 7) {
+        expect(out).toEqual({ kind: 'axes', codes: [], axes: [] });
+        expect(getEnrichment(ctx)?.notice).not.toMatch(/axis breakdown/);
+        expect(getEnrichment(ctx)?.notice).toContain('medcode_map_codes');
+      } else {
+        expect(out.axes.length + out.codes.length).toBeGreaterThan(0);
+        expect(getEnrichment(ctx)?.notice).toBeUndefined();
+      }
     }
   });
 });
@@ -1853,8 +1877,10 @@ describe('a dotted numeric value against the shipped corpus', () => {
     const message = out.error?.message ?? '';
     expect(message).not.toContain('ICD-9-CM');
     if (outcome === 'ndc') expect(message).toContain('National Drug Code (NDC)');
-    // The bare integers no system holds keep the CPT sentence; nothing else gains it.
-    expect(message.includes('CPT'), code).toBe(outcome === 'unknown' && /^\d+$/.test(code));
+    // Conditional CPT guidance is limited to the documented five-character shapes.
+    expect(message.includes('CPT'), code).toBe(
+      outcome === 'unknown' && /^(?:\d{5}|\d{4}[AFMTU])$/.test(code),
+    );
   });
 });
 
@@ -2197,7 +2223,7 @@ describe('values in ICD-9-CM form against the shipped corpus', () => {
 
     it('holds 175 external-cause and 52 procedure spellings in ICD-9-CM form, and no other', () => {
       // RxNorm is left out: no RXCUI is reachable with a dot between its digits (#69).
-      expect(spellings).toBe(1_390_170);
+      expect(spellings).toBe(1_393_080);
       expect(icd9.map((e) => e.spelling)).toEqual(expected);
       const tally = (entries: typeof icd9) =>
         Object.fromEntries(
@@ -2320,7 +2346,7 @@ describe('decode batches and HCPCS dates', () => {
     expect(reply.text.match(/^## /gm)).toHaveLength(50);
   });
 
-  it('relays dates on HCPCS hierarchy children without adding dates to browse or map', async () => {
+  it('relays the same dates on HCPCS children through decode, browse and map', async () => {
     const hierarchy = await getCodePage({ codes: ['J'], system: 'HCPCS', includeHierarchy: true });
     expect(hierarchy.found).toMatchObject([
       {
@@ -2345,8 +2371,18 @@ describe('decode batches and HCPCS dates', () => {
     });
     for (const response of [browse, map]) {
       expect(response.isError).toBeFalsy();
-      expect(JSON.stringify(response.structuredContent)).not.toMatch(/addedDate|lastValidDate/);
-      expect(allText(response)).not.toMatch(/addedDate|lastValidDate/);
+      const { codes, hits } = response.structuredContent as {
+        codes?: Record<string, unknown>[];
+        hits?: Record<string, unknown>[];
+      };
+      const row = (codes ?? hits)?.find((r) => (r.code ?? r.value) === 'J0120');
+      expect(row).toMatchObject({
+        billable: true,
+        header: false,
+        addedDate: '1986-01-01',
+        lastValidDate: null,
+      });
+      expect(allText(response)).toMatch(/J0120.*addedDate: 1986-01-01.*lastValidDate: n\/a/);
     }
   });
 
@@ -2423,11 +2459,12 @@ describe('get_code heavy batches against the shipped index', () => {
     );
   });
 
-  it('decodes all 17 HCPCS range buckets, with their hierarchy', async () => {
+  it('decodes all 17 HCPCS letter ranges and the modifier bucket, with their hierarchy', async () => {
     const codes = await select(
       `SELECT code FROM codes WHERE system = 'HCPCS' AND header = 1 ORDER BY code`,
     );
-    expect(codes).toHaveLength(17);
+    expect(codes).toHaveLength(18);
+    expect(codes).toContain('MODIFIER');
     await expectBatchMatches({ codes, system: 'HCPCS', includeHierarchy: true }, 'J0120');
   });
 
