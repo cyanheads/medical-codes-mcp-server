@@ -71,7 +71,6 @@ worker-configuration.d.ts
 # APPLICATION SPECIFIC
 # =============================================================================
 .storage/
-repomix-output*
 # The bundled SQLite index (data/medical-codes.db) is a deterministic build
 # artifact (>100 MB), kept out of git but shipped in the npm tarball (.npmignore
 # does not exclude it) and the Docker image. Obtain it from the npm package or
@@ -89,7 +88,6 @@ repomix-output*
 tests/fixtures/*.db
 tests/fixtures/*.tmp
 docs/api/
-docs/devdocs.md
 .mcp.json
 .claude/
 .agents/
