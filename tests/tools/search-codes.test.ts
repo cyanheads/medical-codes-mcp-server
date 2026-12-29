@@ -94,6 +94,18 @@ it('keeps literal and substring titles before notes', async () => {
   expect((await search({ query: 'shoulders' })).ids).toEqual([]);
 });
 
+it('answers a query of many terms from every tier', async () => {
+  const kidney = 'k ki kid kidn kidne kidney';
+  const stone = 's st sto ston stone';
+  const every = await search({ query: `${kidney} ${stone}` });
+  expect(every.ids).toEqual((await search({ query: 'kidney stone' })).ids);
+  expect(every.ids).toEqual(['A01', 'A02', 'A03', 'A04']);
+  // No title holds all of these, and one inclusion term does.
+  const { data } = await search({ query: `i in ${kidney} ${stone}` });
+  expect(data.codes).toMatchObject([{ code: 'A03', matchedTerm: 'Stone in *kidney*' }]);
+  expect((await search({ query: `${kidney} ${stone} absent` })).ids).toEqual([]);
+});
+
 it('keeps punctuation inside quantities and preserves meaningful short words', () => {
   expect(tokenizeQuery('a, 0.5 / 1,000 5% Parkinson’s + covid-19 é & the no without % ..')).toEqual(
     ['a', '0.5', '1,000', '5%', "parkinson's", 'covid', '19', 'é', 'no', 'without'],

@@ -17,6 +17,7 @@ import {
   isPossibleIcd9cmVCode,
   ndcCandidates,
 } from '@/services/code-index/detect.js';
+import { searchSql } from '@/services/code-index/search.js';
 import { escapeLike, toFtsMatch, tokenizeQuery } from '@/services/code-index/search-query.js';
 import { ensureIndex } from '../helpers/index-fixture.ts';
 
@@ -345,6 +346,19 @@ describe('searchFts on a query that repeats a token', () => {
       for (const query of [long, `diabetes ${long}`, `${long} diabetes`]) {
         expect(svc.searchFts(query, { limit: 7 })).toEqual({ codes: [], hasMore: false });
       }
+    });
+
+    it('leaves the rest of a query out of the full-text lookup once a part matches nothing', () => {
+      const lookup = (query: string, last: string) =>
+        searchSql(
+          Reflect.get(svc, 'db'),
+          query,
+          { limit: 7 },
+          { phrases: (terms) => terms, withinWordLimit: (terms) => terms },
+        )?.params.filter((param) => param.includes(`"${last}"`)).length;
+      const strengths = Array.from({ length: 1_000 }, (_, i) => `${i + 1}in`);
+      expect(lookup(strengths.join(' '), '1000 in')).toBe(0);
+      expect(lookup(SPELLINGS.join(' '), SPELLINGS.at(-1) ?? '')).toBeGreaterThan(0);
     });
 
     it('pages a clamped query as one ranked set', () => {

@@ -114,6 +114,28 @@ function substringClause(tokens: string[], source: 'titles' | 'terms'): Clause {
   return { sql: clauses.length ? balancedAnd(clauses) : 'TRUE', params };
 }
 
+/** Terms in the first part of a query that {@link fullTextMatch} tests. */
+const FIRST_PART = 8;
+
+/**
+ * The MATCH expression for `phrases`, or one that matches nothing once a leading part
+ * of them does. FTS5 reads every phrase's rows before it joins any, so the parts keep
+ * the work of a long query to the terms that can still match.
+ */
+function fullTextMatch(
+  db: SqliteDb,
+  table: 'cm_terms' | 'codes_fts',
+  phrases: readonly string[],
+): string {
+  const nothing = '""';
+  for (let end = FIRST_PART; end < phrases.length; end *= 2) {
+    const part = toFtsMatch(phrases.slice(0, end));
+    if (!db.query(`SELECT 1 FROM ${table} WHERE ${table} MATCH ? LIMIT 1`).get(part))
+      return nothing;
+  }
+  return toFtsMatch(phrases) ?? nothing;
+}
+
 /**
  * One ordered stream for offset paging. The first matching note is chosen by source
  * order within each tier, with prefix hits preferred. The note predicate runs on a
@@ -138,9 +160,9 @@ export function searchSql(
   const distinct = tokenizeQuery(query);
   if (!distinct.length) return null;
   const tokens = reader.withinWordLimit(distinct.slice(0, MAX_QUERY_TERMS));
-  const prefix = reader.phrases(tokens);
-  const match = toFtsMatch(prefix);
-  if (!match) return null;
+  const phrases = reader.phrases(tokens);
+  if (!phrases.length) return null;
+  const match = fullTextMatch(db, 'codes_fts', phrases);
   const strengths = tokens.filter((token) => variant(token)?.kind === 'strength');
   const guard = substringClause(strengths, 'titles');
   const like = substringClause(tokens, 'titles');
@@ -179,7 +201,13 @@ export function searchSql(
       )
     ) n CROSS JOIN codes c ON c.system='ICD10CM' AND c.code=n.code
     WHERE n.pick=1${where.sql} AND ${noPrefix} AND CASE WHEN ${like.sql} THEN FALSE ELSE TRUE END`;
-    params.push(match, ...termGuard.params, ...termLike.params, ...where.params, ...like.params);
+    params.push(
+      fullTextMatch(db, 'cm_terms', phrases),
+      ...termGuard.params,
+      ...termLike.params,
+      ...where.params,
+      ...like.params,
+    );
   }
   return {
     sql: `${sql} ORDER BY tier, ord, system, code`,
