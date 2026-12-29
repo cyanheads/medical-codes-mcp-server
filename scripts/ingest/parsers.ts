@@ -136,10 +136,8 @@ export interface PcsAxisInput {
  * meaning)` table can hold one meaning per `(position, value)`, so populating
  * positions 2-7 from it would store an arbitrary, often-wrong meaning. Position 1
  * (the 17 Sections) is the one axis whose meaning is globally unambiguous, so it
- * is the only one baked. `medcode_browse_hierarchy` surfaces these Sections at
- * the PCS top level and returns an explicit notice (not wrong/empty data) for
- * deeper positions, where per-table context is required — `medcode_map_codes`
- * children lists the complete codes in a table row instead.
+ * is the only one baked here. `ingestTabular` stores the second axis, whose labels
+ * depend on the Section.
  */
 export function parseIcd10pcsAxes(xml: string): PcsAxisInput[] {
   const out: PcsAxisInput[] = [];

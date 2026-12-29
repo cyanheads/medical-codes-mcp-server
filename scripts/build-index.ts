@@ -10,13 +10,17 @@
  * writes `data/medical-codes.db`. For tests and local smoke runs use
  * `scripts/build-fixture-db.ts`, which writes a small synthetic DB instead.
  *
+ * `docs/building-the-index.md` lists every input: besides the files below, the October
+ * order files, the ICD-10-CM tabular XML, both conversion tables and the NDC-HCPCS
+ * crosswalk.
+ *
  * Canonical sources (static bulk downloads, no key, no runtime API):
  *  - ICD-10-CM order file: CDC NCHS FTP
  *      ftp.cdc.gov/pub/Health_Statistics/NCHS/Publications/ICD10CM/<FY>/
  *      icd10cm-code-descriptions-<FY>.zip → icd10cm-order-<FY>.txt (the zip nests
  *      it in a subfolder; extract it flat — the probe does not recurse)
  *  - ICD-10-PCS order file: CMS ICD-10 page
- *      → icd10pcs_order_<FY>.txt  (+ icd10pcs_tables_<FY>.xml for pcs_axes)
+ *      → icd10pcs_order_<FY>.txt  (+ icd10pcs_tables_<FY>.xml for both axis tables)
  *  - HCPCS Level II quarterly file: CMS HCPCS quarterly-update page
  *      → HCPC<yr>_<JAN|APR|JUL|OCT>_ANWEB_<posted>.txt — the file name sets the
  *      release label and effective dates (`hcpcsRelease`), so keep it as published
@@ -39,6 +43,7 @@
  * Usage:
  *   bun run scripts/ingest/fetch-rxnav.ts                                    # once, for RxNorm
  *   bun run scripts/ingest/fetch-rxclass.ts                                  # then, for RxClass
+ *   bun run scripts/ingest/fetch-rxhistory.ts                                # retired RXCUIs
  *   bun run scripts/build-index.ts --from-dir ./.sources --fy 2027 [--out data/medical-codes.db]
  *   Expected files in --from-dir (match the names above; the script probes common variants).
  *   `--fy` labels the ICD-10-CM/PCS releases only; HCPCS takes its release from
