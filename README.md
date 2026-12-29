@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.6.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/medical-codes-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/medical-codes-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/medical-codes-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.6.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/medical-codes-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/medical-codes-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/medical-codes-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -42,12 +42,12 @@ US medical codes — ICD-10-CM, ICD-10-PCS, HCPCS Level II, and RxNorm with RxCl
 
 | Tool | Description |
 |:---|:---|
-| `medcode_get_code` | Decode all 1–50 codes in a request. Auto-detects the system per code and returns partial successes in `found` and `notFound`. |
-| `medcode_search_codes` | Full-text search over official descriptions — go from a clinical description to the code. |
-| `medcode_check_code` | Validate a code's existence, currency, and billability, with a `whyNot` for non-billable/terminated cases. |
-| `medcode_map_codes` | Crosswalk a code within its hierarchy (`parents`/`children`), a drug across RxNorm (name ↔ RXCUI, NDC ↔ RXCUI, RXCUI → ingredients/brands), or a drug to its RxClass classes and a class to its member drugs. |
-| `medcode_browse_hierarchy` | Walk a system's hierarchy for discovery without a search term. |
-| `medcode_list_systems` | List bundled systems with release identifiers, effective dates, and code counts, and the RxClass layer with each source's version (provenance). |
+| `medcode_get_code` | Decode 1–50 codes or package NDCs with optional hierarchy and ICD-10-CM tabular notes. |
+| `medcode_search_codes` | Find codes by description, inclusion term, added date or last valid date. |
+| `medcode_check_code` | Check validity and billability today, including recorded retirements and direct replacement links. |
+| `medcode_map_codes` | Walk a hierarchy, collect billable descendants, link NDCs to HCPCS billing units, or map drugs, products, packages and classes. |
+| `medcode_browse_hierarchy` | Explore ICD-10-CM chapters and blocks, ICD-10-PCS sections and tables, or HCPCS ranges and modifiers. |
+| `medcode_list_systems` | Check releases, dates, code counts, the CMS crosswalk quarter and RxClass source versions. |
 
 ## How it works
 
@@ -57,19 +57,20 @@ Only freely-redistributable, public-domain US federal code sets are bundled, bak
 
 | System | Source | Covers |
 |:---|:---|:---|
-| **ICD-10-CM** | [CDC/NCHS](https://www.cdc.gov/nchs/icd/icd-10-cm/index.html) — US federal, public domain | Diagnoses (billable leaf codes + non-billable category headers) |
-| **ICD-10-PCS** | [CMS](https://www.cms.gov/medicare/coding-billing/icd-10-codes) — US federal, public domain | Inpatient procedures (axis-based 7-character codes) |
-| **HCPCS Level II** | [CMS](https://www.cms.gov/medicare/coding-billing/healthcare-common-procedure-system) — US federal, public domain | Supplies, drugs, and non-physician services |
-| **RxNorm** | [NLM RxNav](https://rxnav.nlm.nih.gov/) — public domain | Drugs: name ↔ RXCUI, NDC ↔ RXCUI crosswalk, ingredients, and brands |
+| **ICD-10-CM** | [CDC/NCHS](https://www.cdc.gov/nchs/icd/icd-10-cm/index.html) | Diagnoses, tabular instructions and conversion links (FY2027 April update) |
+| **ICD-10-PCS** | [CMS](https://www.cms.gov/medicare/coding-billing/icd-10-codes) | Inpatient procedures, tables and conversion links (FY2027 April update) |
+| **HCPCS Level II** | [CMS](https://www.cms.gov/medicare/coding-billing/healthcare-common-procedure-system) | Supplies, drugs, services and modifiers (January 2027) |
+| **CMS NDC–HCPCS crosswalk** | [CMS quarterly files](https://www.cms.gov/medicare/payment/part-b-drugs/asp-pricing-files) | Package identifiers and billing units (2027 Q1) |
+| **RxNorm** | [NLM RxNav](https://rxnav.nlm.nih.gov/) | Current drug concepts, package links and selected concept history |
 | **RxClass drug classes** | [NLM RxClass](https://lhncbc.nlm.nih.gov/RxNav/applications/RxClassIntro.html) — US government sources only | Classes of the RxNorm drugs: pharmacologic class, mechanism of action, physiologic effect, pharmacokinetics, therapeutic category, chemical structure, diseases treated/prevented and contraindications, VA class, DEA schedule, CVX vaccine code |
 
-**RxNorm** bundles the current normalized drug vocabulary — ingredients, brand names, clinical & branded drugs, and packs, with their NDC and ingredient/brand crosswalks — sourced at build time from the keyless [RxNav REST API](https://rxnav.nlm.nih.gov/), which serves the public-domain normalized layer only. The full UMLS-licensed RxNorm release is intentionally excluded, so the package stays freely redistributable.
+**RxNorm** uses the keyless [RxNav REST API](https://rxnav.nlm.nih.gov/) at build time. Search covers current ingredients, brands, clinical and branded drugs, and packs. The index keeps obsolete, remapped and noncurrent RXCUIs separately and excludes the full UMLS-licensed release.
 
-**RxClass** is a class layer over those drugs, not a code system: 20,723 classes and 87,269 drug–class edges, fetched at build time from the keyless [RxClass API](https://rxnav.nlm.nih.gov/REST/rxclass/). Six sources are bundled, all US government works: `MEDRT` (VA MED-RT — mechanism, physiologic effect, pharmacokinetics, chemical structure, and disease relations), `FDASPL` (FDA established pharmacologic classes and related classes from structured product labels), `FMTSME` (therapeutic categories), `VA` (VA National Formulary classes), `RXNORM` (DEA controlled-substance schedules), and `CDC` (CVX vaccine codes). Four are excluded: `ATC` and `ATCPROD`, whose WHO terms bar copying and distribution for commercial purposes; `SNOMEDCT`, which is under the SNOMED CT Affiliate license; and `DAILYMED`, which repeats FDASPL's edges almost exactly (8,696 of its 8,710) and publishes no version.
+**RxClass** links those drugs to classes from six [RxClass API](https://rxnav.nlm.nih.gov/REST/rxclass/) sources. `MEDRT` covers VA MED-RT relations, `FDASPL` FDA product labels, `FMTSME` therapeutic categories, `VA` National Formulary classes, `RXNORM` DEA schedules, and `CDC` CVX vaccine codes. The build excludes `ATC`, `ATCPROD` and `SNOMEDCT` for licensing reasons and `DAILYMED` because it largely duplicates FDASPL and lacks a version.
 
 > This product uses publicly available data courtesy of the U.S. National Library of Medicine (NLM), National Institutes of Health, Department of Health and Human Services; NLM is not responsible for the product and does not endorse or recommend this or any other product.
 
-CPT (AMA copyright) and SNOMED CT / LOINC (UMLS-license-gated) are intentionally absent — not freely redistributable, so they cannot ship in an offline package.
+CPT / HCPCS Level I, dental CDT, SNOMED CT and LOINC are outside the bundle. A possible CPT or CDT spelling in a miss is a hint only.
 
 **US scope.** ICD-10-CM and ICD-10-PCS are the US clinical modifications, not the WHO ICD-10/ICD-11 base or another country's national modification.
 
@@ -77,73 +78,75 @@ CPT (AMA copyright) and SNOMED CT / LOINC (UMLS-license-gated) are intentionally
 
 ## Capability reference
 
+For paged results, keep the request unchanged and pass `nextCursor` as `cursor` until no token remains. `limit` defaults to `MEDCODE_MAX_RESULTS` (50, maximum 200). Identifiers longer than 64 trimmed characters miss without a lookup. Misses quote at most 64 trimmed characters plus `…`. Search text, drug names and class names are exempt from the identifier limit.
+
 ### `medcode_get_code` <sub>tool</sub>
 
-- Accepts 1–50 codes in `codes`. For one code, `{"code":"G47.33"}` also works. Each input is resolved independently, so a batch can mix systems.
-- Decodes a National Drug Code (NDC) directly to its RxNorm product — hyphenated FDA segment configurations (4-4-2, 5-3-2, 5-4-1, or the 11-digit 5-4-2) or bare 10/11 digits — offline via the bundled NDC↔RxNorm map, tagged `source: "NDC"`
-- Partial success: resolved codes in `found`, unresolved in `notFound` with a per-code reason — a bare integer that resolves nowhere is named as a possible CPT / HCPCS Level I code, which is out of scope, except a bare 10/11-digit one, which is named as an NDC no bundled drug maps to; a numeric or external-cause value in ICD-9-CM form (`250.00`, `00.1`, `E880.9`) resolves in no bundled system and is named as ICD-9-CM, which is not bundled; an ICD-10-PCS section value (`0`) looked up under `system: "ICD10PCS"` is named as a section, not a code; and a value longer than 64 characters once trimmed is not looked up. A miss echoes at most the first 64 trimmed characters of a value, plus `…`
-- A code written in ICD-10-CM dotted form (`A01.00`) resolves to ICD-10-CM; an explicit `system` overrides auto-detection when a value is genuinely ambiguous (an ambiguous code lists its `candidateSystems`) and skips the NDC decode; `includeHierarchy` attaches each code's parent and immediate children
-- HCPCS rows, including attached children, carry `addedDate` and `lastValidDate` as `YYYY-MM-DD`. Missing dates are `null`, including on codes outside HCPCS.
-- `alsoInSystems` names other bundled systems holding the same code string — it is a different code in each
-- RxNorm rows carry `billable: null` (RxNorm has no billing concept) and `shortDescription: null` (RxNorm publishes a single name); `chapter` holds the RxNorm term type (`IN`, `SCD`, `SBD`, …)
-- Errors: `ambiguous_system` when every requested code is present in more than one bundled system and no `system` is given, with the union of those systems in `candidateSystems`; `no_codes_found` when none of the requested codes resolve otherwise — in any bundled system, or under an explicit `system` in that system — naming any other bundled system that holds a code, each code present in more than one system, and the section values, bare integers, ICD-9-CM forms, NDCs, and values too long to be any code among the misses
+- Send 1–50 values in `codes` or one as `{"code":"G47.33"}`. Omit `system` for mixed codes and NDCs. An explicit system applies to the whole batch and skips NDC decoding.
+- NDCs decode to RxNorm products with `source: "NDC"`. Here and in `medcode_map_codes`, use 4-4-2, 5-3-2, 5-4-1 or 5-4-2 segments or bare 10/11 digits. One leading `NDC`, `NDC:` or `NDC#` label and typographic dashes are accepted.
+- `includeHierarchy` adds the parent and immediate children. If `childrenTruncated`, page `children` with `medcode_map_codes` from the original code and resolved system.
+- `includeNotes` independently adds ICD-10-CM `notes` with `type`, `text` and `from` for the code and its ancestors. Only the requested code contributes `inclusionTerm` entries.
+- Read both `found` and `notFound`. Misses can carry `candidateSystems`, direct `replacedBy` links or guidance for incomplete prefixes.
+- If every input is ambiguous, `ambiguous_system` lists the candidate systems. Other batches with no successful decodes return `no_codes_found`.
+- RxNorm has a single name and no billing concept. Both `shortDescription` and `billable` are `null`.
 
 ---
 
 ### `medcode_search_codes` <sub>tool</sub>
 
-- Every search term must appear — matched first as a token prefix, then as a substring, so inflected and compound forms are also found; an RxNorm concept matches on its drug name alone, never its term type
-- A repeated term counts once, and a search applies at most its first 1,000 distinct terms; past that, the notice says how many distinct terms the query carried and that the rest were not applied
-- Filter by `system`, `billableOnly` (exclude headers/categories, terminated HCPCS codes, and every RxNorm concept — RxNorm has no billing concept), and `chapter` (for RxNorm, the term type)
-- Results are ranked by full-text relevance and identify their code system. HCPCS rows include the code's added date and inclusive last valid date when CMS supplies them.
-- Paginates via `cursor`/`limit` (default `MEDCODE_MAX_RESULTS`, ceiling 200); discloses `truncated`/`nextCursor`, and returns a notice with the query when nothing matches; `effectiveQuery` carries the whole query, while the notice quote and `appliedFilters.chapter` are cut at 64 characters
+- Supply `query`, `addedSince` or `endedSince`. Both dates are inclusive lower bounds (`YYYY-MM-DD`) on known dates, combine with each other and text, and include future dates.
+- Without text, results sort by added date if requested, otherwise by last valid date, then system and code. With text, title prefixes rank before substring matches, followed by direct ICD-10-CM inclusion matches with `matchedTerm`.
+- All terms must match. Punctuation generally separates words, “the” drops beside other terms, and variants like `500mg`, `covid19` and `parkinsons` work. At most 1,000 distinct terms apply, counting each word in a term like `2.5`. A notice discloses the rest.
+- Filter by `system`, `billableOnly` or `chapter` (CM first letter, PCS section, HCPCS letter or `MODIFIER`, RxNorm term type). `billableOnly` excludes headers, modifiers, future and ended codes and all RxNorm concepts.
+- Check `effectiveQuery`, `appliedFilters` and any `notice` on an empty page. The chapter echo is limited to 64 characters plus `…`. Search results paginate.
 
 ---
 
 ### `medcode_check_code` <sub>tool</sub>
 
-- Discriminated `status`: `valid_billable`, `valid_not_billable`, `valid_header`, `valid`, or `terminated` — `valid_header` covers an ICD-10-CM category, a HCPCS range bucket, and an ICD-10-PCS table row; `valid` is a current RxNorm concept, returned with `billable: null` because RxNorm has no billing concept
-- `whyNot` explains non-billable/terminated cases — a non-billable or terminated code is a successful result, not an error
-- `lastValidDate` gives the final UTC day a HCPCS code remains valid, including a scheduled date in the future. Its status becomes `terminated` the following day. Codes with no recorded last valid date return `null`.
-- A code written in ICD-10-CM dotted form (`A01.00`) resolves to ICD-10-CM; `alsoInSystems` names other bundled systems holding the same code string, since the verdict applies only to the resolved system
-- Errors: `unknown_code` (absent from the named system, or with no `system` from every bundled system, naming every system the code's shape fits (for a dotted ICD-10-CM form, ICD-10-CM alone) — under an explicit `system`, a code another bundled system holds is named as that system's code, and under `ICD10PCS` a section value (`0`) as a section that `medcode_browse_hierarchy` lists; a numeric or external-cause value in ICD-9-CM form (`250.00`, `724.2`, `00.1`, `E880.9`) resolves in no bundled system, with or without `system`, and is named as ICD-9-CM, which is not bundled; a value longer than 64 characters once trimmed is not looked up; an NDC lands here too, including a well-formed bare 10/11-digit one no bundled drug maps to, with a recovery pointing at `medcode_get_code` and `medcode_map_codes` `ndc_to_rxcui`) and `ambiguous_system` (present in multiple systems, no `system` given)
+- `status` is `valid_billable`, `valid_header`, `valid_not_billable`, `valid` (current RxNorm) or `terminated`. Read `whyNot` for future starts, modifiers, headers, scheduled changes and retirements. RxNorm always has `billable: null`.
+- `releaseId`, `effectiveStart` and `effectiveEnd` describe the release. Individual dates govern the verdict on the current UTC day. The HCPCS `lastValidDate` is inclusive. A modifier is never billable alone.
+- A recorded ICD-10 retirement or inactive RXCUI checks as `terminated`. A five-digit RXCUI needs `system: "RXNORM"`, since a bare one is usually a CPT code. Verify every `replacedBy` target individually, including absent or inactive ones. Current membership takes precedence.
+- For `ambiguous_system` retry with `system`. An `unknown_code` message may point to another system, an incomplete code’s ancestor, or an out-of-scope spelling. Decode NDCs with `medcode_get_code` instead.
 
 ---
 
 ### `medcode_map_codes` <sub>tool</sub>
 
-- Hierarchy directions `parents`/`children` walk one level per call (depth-1). A code's parent is the nearest ancestor the release holds as a code: an ICD-10-CM code padded with the placeholder X steps past a padding level that is not a code (`S82.66XA` → `S82.66`). An ICD-10-PCS three-character table row's children are the complete codes that begin with it, and a complete code's parent is its table row (`0DTJ4ZZ` → `0DT`). RxNorm concepts have no code hierarchy
-- Drug directions (RxNorm): `name_to_rxcui` (matches the drug name, never the term type), `ndc_to_rxcui`/`rxcui_to_ndc` (NDC accepted hyphenated in an FDA segment configuration — 4-4-2, 5-3-2, 5-4-1, or the 11-digit 5-4-2 — or as bare 10/11 digits), `rxcui_to_ingredients`/`rxcui_to_brands`. Each `name_to_rxcui`, `ndc_to_rxcui`, `rxcui_to_ingredients`, and `rxcui_to_brands` hit carries the target's `conceptType`: `IN`/`PIN`/`MIN`/`BN` for ingredients and brands, `SCD`/`SBD`/`GPCK`/`BPCK` for drug products (every `ndc_to_rxcui` hit is one)
-- `rxcui_to_brands` on an ingredient lists distinct brands reached through its bundled products. A combination brand can appear under more than one ingredient. A product lookup returns its direct brand links.
-- Drug-class directions (RxClass): `rxcui_to_classes` returns an RXCUI's classes, and `class_to_rxcuis` a class ID's direct member RXCUIs, each with its RxNorm name and `conceptType`. Each hit carries `classType`, `source` (the RxClass source asserting it), and `relation` (`has_epc`, `may_treat`, …) — one hit per class × source × relation. A relation starting `ci_` (`ci_with`, `ci_moa`, `ci_pe`, `ci_chemclass`) is a contraindication, not an indication
-- RxClass attaches most classes to ingredients, so a drug product also returns its ingredients' classes, naming the ingredient in `via` (an `IN` over its `PIN`); inheritance runs upward only. DEA schedules are recorded only on drug products, and VA classes almost only there: map a product for those — an ingredient's empty `SCHEDULE` or `VA` result says so rather than reading as unscheduled or unclassified. Membership is direct: a class whose drugs all attach to its subclasses (`N0000193873` "Diuretic") returns no members, and the class hierarchy is not walked
-- Class IDs match case-insensitively, and a one-digit CVX vaccine code reads as its zero-padded ID (`3` is CVX `03`)
-- `classType` (`EPC`, `MOA`, `PE`, `PK`, `TC`, `CHEM`, `DISEASE`, `VA`, `SCHEDULE`, `CVX`) narrows the two class directions and is rejected on every other
-- `children`, `name_to_rxcui`, `rxcui_to_ndc`, `rxcui_to_classes`, and `class_to_rxcuis` paginate via `cursor`/`limit` — one RXCUI can carry thousands of package NDCs and one class thousands of members; `limit` and `cursor` are rejected on every other direction, and `system` steers only `parents`/`children` (the drug and class directions accept only `RXNORM`)
-- Every hit carries `source` provenance so a chained call uses the right identifier; a resolvable source with no edge in the requested direction is a successful empty result with a notice, not an error — a brand name has no classes, for instance
-- Errors:
-  - `no_mapping`: the source doesn't resolve. The message names what was sent instead when it can tell: a code-system name (recovered to the input the direction takes), an NDC or class ID where an RXCUI belongs, a bare integer that may be an out-of-scope CPT / HCPCS Level I code, a value in ICD-9-CM form (not bundled), an ICD-10-PCS section value under `system: "ICD10PCS"`, or a code that another bundled system holds. On every direction but `name_to_rxcui`, a value longer than 64 characters once trimmed is not looked up. An `ndc_to_rxcui` miss says whether the NDC is malformed or simply maps to no bundled drug. For a drug name that misses `name_to_rxcui`, try the ingredient alone or search RXNORM by the name and strength with `medcode_search_codes`. Use chapter `SCD` for clinical drugs or `SBD` for branded drugs.
-  - `field_not_applicable`: a `system`, `classType`, `limit`, or `cursor` the direction does not use
-  - `direction_unavailable`: RxNorm, or for the class directions the RxClass layer, is not bundled in this build
-  - `ambiguous_system`
+Send `from` (alias `code`, never both) and `direction`. Each hit identifies its `source` and target `value`.
+
+| Direction | Result | Paged |
+|:---|:---|:---|
+| `parents` / `children` | One level, skipping missing padding codes (`S82.66XA` → `S82.66`) | `children` only |
+| `billable_descendants` | All billable codes strictly below a code, PCS table or HCPCS bucket | Yes |
+| `ndc_to_hcpcs` / `hcpcs_to_ndc` | CMS package links, `hcpcsDosage` and `unitsPerPackage` for the entire package, including fractions | `hcpcs_to_ndc` only |
+| `name_to_rxcui` | RxNorm drug name substring matches, with `conceptType` | Yes |
+| `ndc_to_rxcui` / `rxcui_to_ndc` | Current RxNorm package links | `rxcui_to_ndc` only |
+| `rxcui_to_products` | Linked drugs and packs for an ingredient, branded drugs and packs for a brand | Yes |
+| `rxcui_to_ingredients` / `rxcui_to_brands` | Product links, brands across an ingredient’s products or ingredients across a brand’s branded drugs (packs excluded from that union) | No |
+| `name_to_classes` | All word prefixes in any order, ranked by distinct direct `memberCount` including contraindications | Yes |
+| `rxcui_to_classes` / `class_to_rxcuis` | A drug’s classes, including those inherited `via` an ingredient, or a class ID’s direct drug links | Yes |
+
+- `system` selects the hierarchy. CMS directions accept only `HCPCS` if supplied, RxNorm and RxClass only `RXNORM`. CMS coverage is partial and independent of RxNorm. Check all returned NDC/code pairs and the crosswalk quarter.
+- Only the three class directions accept `classType` (`EPC`, `MOA`, `PE`, `PK`, `TC`, `CHEM`, `DISEASE`, `VA`, `SCHEDULE`, `CVX`). Class IDs ignore case and a one-digit CVX ID is zero-padded.
+- Read each `relation` before counting drugs. `ci_` means contraindication. Use products for DEA schedules and most VA classes. Class membership excludes subclasses.
+- A known source without links returns an empty result with a notice. `no_mapping` means an unresolved source or no matching name, `direction_unavailable` a missing data layer, `field_not_applicable` an unused filter or paging field, and `ambiguous_system` a hierarchy source needing `system`.
 
 ---
 
 ### `medcode_browse_hierarchy` <sub>tool</sub>
 
-- With no `node`: top-level entries (ICD-10-CM categories, HCPCS range buckets, ICD-10-PCS first-axis values); with a `node`: its immediate children
-- ICD-10-CM/HCPCS use a prefix hierarchy; ICD-10-PCS is axis-based and only the top-level Section axis is browsable — positions 2–7 are context-dependent and not enumerable from a flat partial code, so `medcode_map_codes` `children` lists the complete codes in a table row
-- Paginates via `cursor`/`limit` (default `MEDCODE_MAX_RESULTS`, ceiling 200)
-- Errors: `unknown_node` when the node doesn't exist — including a node in ICD-9-CM form (`E880.9`, `00.1`), which no bundled system holds, and, outside RxNorm, one longer than 64 characters once trimmed — or, for ICD-10-PCS, uses an out-of-alphabet character or begins no bundled code
+- Supply `system` and omit `node` to start. Page each level independently. An unrecognized node gives `unknown_node`, while a leaf returns an empty page. RxNorm has no hierarchy.
+- `ICD10CM` now starts at chapters. Follow `codes[].code` through blocks to categories and children (`E00-E89` → `E08-E13` → `E11`). Rows marked `range` are browse-only. Single-category blocks can lead straight to a category.
+- `ICD10PCS` starts with `axes`. Append each `value` to build a two-character prefix (`0` → `0D`), then select a table from `codes` (`0DT`). A table or longer partial prefix lists matching complete codes.
+- `HCPCS` starts with procedure letters and `MODIFIER`. Browse and hierarchy map code rows include `header`, `billable`, `addedDate` and `lastValidDate`, with missing dates set to `null`.
 
 ---
 
 ### `medcode_list_systems` <sub>tool</sub>
 
-- No input; returns one entry per bundled system with `releaseId`, `effectiveStart`/`effectiveEnd`, `codeCount`, `sourceUrl`, and `builtAt`
-- `builtAt` dates the system's data: for ICD-10-CM, ICD-10-PCS, and HCPCS, the time the index was built from the named release; for RxNorm, which publishes no release label, the date the RxNav snapshot was fetched, so a rebuild from the same snapshot reports the same date
-- `classLayer` reports the RxClass layer apart from the code systems: its class and edge counts, and per source the RxClass version (null where RxClass publishes none — CDC), the classes and edges it contributes, and the date the RxClass snapshot was fetched; null on a build without the layer
-- Confirms exactly which ICD-10-CM/PCS fiscal year, HCPCS release, RxNorm snapshot, and RxClass sources are baked into the running build
+- Takes no input. Each system reports `releaseId`, `effectiveStart`, `effectiveEnd`, `codeCount`, `sourceUrl` and `builtAt`. RxNorm uses the RxNav snapshot time for `builtAt`, other systems the index build time.
+- `cmsCrosswalk` reports its quarter and inclusive dates. `classLayer` gives class and edge counts plus versions, counts and fetch dates per source. A missing layer returns `null`.
 
 ## Features
 
@@ -151,14 +154,14 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 ICD-10 / HCPCS / RxNorm-specific:
 
-- Bundled SQLite + FTS5 index — offline, keyless, deterministic; no runtime network I/O, no rate limit
+- Local SQLite + FTS5 lookups require no API key or upstream connection.
 - Auto-detection uses code shape and membership in the bundled systems. A dot after the third character favors ICD-10-CM when it holds the code. A dot between digits rules out an RXCUI. Exclusive ICD-9-CM spellings (`250.00`, `00.1`, `E880.9`) never resolve. Pass `system` to disambiguate collisions.
-- Real billable/validity signal from the source releases — the order-file billable flag and, for HCPCS, the termination date read against the date of the call drive `medcode_check_code`, not a heuristic; RxNorm, which has no billing concept, reports `billable: null` rather than a verdict
+- Code dates and release dates are independent. After a release ends, check, decode, search, browse and hierarchy maps warn about expired data while retaining the indexed verdict. CMS package maps also warn before their payment quarter begins.
 
 Agent-friendly output:
 
 - Provenance on every response — the resolved `system` is echoed for chaining, `alsoInSystems` flags a code string that means something different in another bundled system, and `medcode_list_systems` reports exactly which release is baked into the build
-- Graceful partial failure — `medcode_get_code` returns per-code `found`/`notFound` rows instead of failing the batch
+- Partial results preserve successful decodes alongside per-code misses.
 - Discriminated output contracts — `medcode_check_code`'s typed `status` and `medcode_map_codes`' `source` let callers branch on data, not string parsing
 
 ## Getting started
@@ -224,7 +227,7 @@ When enabled, the server sends tool-call counts, failure types, latency, server 
 
 ### Local development
 
-Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+ — the server falls back to the `better-sqlite3` optional dependency when not run under Bun).
+Requires [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+ — the server falls back to the `better-sqlite3` optional dependency when not run under Bun).
 
 - **Clone and install:**
 

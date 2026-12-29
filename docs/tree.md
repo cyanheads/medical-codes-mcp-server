@@ -1,6 +1,6 @@
 # medical-codes-mcp-server - Directory Structure
 
-Generated on: 2026-12-26 14:40:25
+Generated on: 2026-12-29 16:30:37
 
 ```text
 medical-codes-mcp-server/
@@ -125,9 +125,15 @@ medical-codes-mcp-server/
 │       └── SKILL.md
 ├── scripts/
 │   ├── ingest/
+│   │   ├── cms-crosswalk.ts
+│   │   ├── code-history.ts
 │   │   ├── fetch-rxclass.ts
+│   │   ├── fetch-rxhistory.ts
 │   │   ├── fetch-rxnav.ts
-│   │   └── parsers.ts
+│   │   ├── parsers.ts
+│   │   ├── rxhistory-cache.ts
+│   │   ├── rxnorm-ttys.ts
+│   │   └── tabular.ts
 │   ├── _db-writer.ts
 │   ├── build-changelog.ts
 │   ├── build-fixture-db.ts
@@ -145,7 +151,6 @@ medical-codes-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -172,11 +177,21 @@ medical-codes-mcp-server/
 │   │           └── search-codes.tool.ts
 │   ├── services/
 │   │   └── code-index/
+│   │       ├── cms-crosswalk.ts
 │   │       ├── code-index-service.ts
+│   │       ├── code-miss.ts
 │   │       ├── detect.ts
 │   │       ├── echo.ts
+│   │       ├── index-table.ts
+│   │       ├── related-drugs.ts
+│   │       ├── rxclass-names.ts
 │   │       ├── schema.ts
-│   │       └── types.ts
+│   │       ├── search-query.ts
+│   │       ├── search.ts
+│   │       ├── sql-page.ts
+│   │       ├── tabular.ts
+│   │       ├── types.ts
+│   │       └── validity.ts
 │   └── index.ts
 ├── tests/
 │   ├── app/
@@ -194,17 +209,24 @@ medical-codes-mcp-server/
 │   │   └── code-inputs.fuzz.test.ts
 │   ├── helpers/
 │   │   ├── bundled-index.ts
+│   │   ├── cms-fixture.ts
 │   │   ├── commonmark.ts
 │   │   ├── echo-bound.ts
 │   │   ├── get-code-pages.ts
-│   │   └── index-fixture.ts
+│   │   ├── index-fixture.ts
+│   │   └── tabular-fixture.ts
 │   ├── ingest/
 │   │   ├── parsers.test.ts
-│   │   └── rxclass-parser.test.ts
+│   │   ├── rxclass-parser.test.ts
+│   │   └── rxhistory.test.ts
 │   ├── integration/
 │   │   ├── bundled-class-directions.test.ts
 │   │   ├── bundled-class-layer.test.ts
-│   │   └── bundled-index-correctness.test.ts
+│   │   ├── bundled-cms-crosswalk.test.ts
+│   │   ├── bundled-drug-graph.test.ts
+│   │   ├── bundled-index-correctness.test.ts
+│   │   ├── bundled-search.test.ts
+│   │   └── code-validity.test.ts
 │   ├── scripts/
 │   │   ├── build-index.test.ts
 │   │   ├── db-writer.test.ts
@@ -221,6 +243,10 @@ medical-codes-mcp-server/
 │       ├── caller-echo.test.ts
 │       ├── class-layer-absent.test.ts
 │       ├── class-layer-empty.test.ts
+│       ├── cms-crosswalk.test.ts
+│       ├── cms-unavailable.test.ts
+│       ├── code-history.test.ts
+│       ├── code-misses.test.ts
 │       ├── correctness-critical.test.ts
 │       ├── error-envelope.test.ts
 │       ├── format-rendering.test.ts
@@ -229,7 +255,9 @@ medical-codes-mcp-server/
 │       ├── medcode-tools.test.ts
 │       ├── rxnorm-brands.test.ts
 │       ├── rxnorm-output.test.ts
-│       └── strict-inputs.test.ts
+│       ├── search-codes.test.ts
+│       ├── strict-inputs.test.ts
+│       └── tabular.test.ts
 ├── .dockerignore
 ├── .env.example
 ├── .gitattributes

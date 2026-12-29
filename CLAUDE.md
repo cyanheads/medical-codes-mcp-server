@@ -2,9 +2,9 @@
 
 **Server:** medical-codes-mcp-server
 **Version:** 0.6.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -38,7 +38,7 @@ import { SYSTEM_IDS } from '@/services/code-index/types.js';
 
 export const checkCodeTool = tool('medcode_check_code', {
   title: 'Check Medical Code',
-  description: 'Validate whether a US medical code exists, is current, and is billable …',
+  description: 'Check a US medical code against its bundled release on the current UTC date …',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 
   input: z.object({
@@ -52,7 +52,12 @@ export const checkCodeTool = tool('medcode_check_code', {
       .describe('Discriminated validity status.'),
     billable: z.boolean().nullable()
       .describe('True only when status is valid_billable; null when the system has no billing concept.'),
-    whyNot: z.string().nullable().describe('Explanation for non-billable/terminated, or null.'),
+    whyNot: z.string().nullable().describe('Explanation for non-billable codes, retirement or scheduled termination.'),
+    releaseId: z.string().nullable().describe('Release supplying this verdict, when known.'),
+    effectiveStart: z.iso.date().nullable().describe('First day of the release, when known.'),
+    effectiveEnd: z.iso.date().nullable().describe('Last day of the release, when known.'),
+    lastValidDate: z.iso.date().nullable().describe('Inclusive HCPCS termination date, when known.'),
+    replacedBy: z.array(z.string()).optional().describe('Direct historical links, including inactive targets.'),
   }),
 
   // Typed per-tool error contract — ctx.fail is type-checked against these reasons.
@@ -81,7 +86,9 @@ export const checkCodeTool = tool('medcode_check_code', {
 });
 ```
 
-Output design conventions this server follows: echo the resolved `system` on every result (provenance for chaining); split validity from existence (a non-billable/terminated code is a successful result with a `whyNot`); publish `null` for a field the system's release does not carry (RxNorm `billable` and `shortDescription`, driven by `SYSTEM_TRAITS` in `types.ts`) rather than the placeholder the row stores; partial-success batch shapes (`medcode_get_code` returns `found` / `notFound`); `ctx.enrich` for truncation disclosure on `medcode_search_codes` / `medcode_browse_hierarchy`; and every value a tool did not author (codes, descriptions, RxNorm/RxClass names, release metadata, echoed input) renders through `_render.ts`'s `literal()` / `literalAtHeadingEnd()` / `tableRow()` — in `format()`, and in each notice's `enrichmentTrailer.render`, which escapes the whole line for `content[]` while `structuredContent.notice` carries it as written — so a CommonMark parse of `content[]` reads it back as `structuredContent` carries it. Error messages and recovery hints are plain text — the framework escapes them — so they name fields without backticks. A caller value never reaches a miss, notice, `notFound` row, or log field raw: it goes through `echoValue` / `quoteValue` (at most its first 64 trimmed characters plus `…`), and a code input longer than 64 characters once trimmed is not looked up.
+Echo the resolved `system` where applicable and disclose other holders in `alsoInSystems`. Keep code membership separate from validity. A recorded retirement is a successful check with `whyNot`, but a historical ICD-10 code or RXCUI absent from current rows stays in `notFound` on a partial decode. Check current membership before history. Preserve every direct `replacedBy` link. Keep `validity.ts` row and SQL predicates in sync across UTC boundaries, including `header_from` transitions, future additions, inclusive last-valid dates and modifiers. Release windows drive disclosures independently. Use `SYSTEM_TRAITS` for absent fields such as RxNorm `billable` and `shortDescription`.
+
+Use `ctx.enrich` for notices and pagination on search, browse and paged map directions. Render all external values through `literal()`, `literalAtHeadingEnd()` or `tableRow()` in `_render.ts`. Escape a notice as a whole in `enrichmentTrailer.render` so CommonMark reads back the value in `structuredContent.notice`. Errors and recovery hints use plain text without backticks because the framework escapes them. Use `echoValue` / `quoteValue` for caller values in misses, notices, `notFound` and logs (first 64 trimmed characters plus `…` for overlong input). Reject overlong identifiers as misses without a lookup. The identifier bound does not limit search text, drug names or class names.
 
 ### Server config
 
@@ -121,7 +128,8 @@ await createApp({
   title: 'medical-codes-mcp-server',          // display name — the machine name, NOT Title Case
   sessionMode: 'stateless',                   // HTTP session posture, declared in src/
   tools: [getCodeTool, searchCodesTool, checkCodeTool, mapCodesTool, browseHierarchyTool, listSystemsTool],
-  instructions: 'Offline US healthcare code lookup and crosswalk …', // session-level context
+  skills: 'skills',
+  instructions: 'Offline, keyless US medical code lookup …', // session-level context
   landing: { requireAuth: false, tagline: '…', repoRoot: '…', links: [/* .gov sources */] },
   async setup() {
     await initCodeIndexService();             // open the bundled DB read-only once at startup
@@ -132,7 +140,7 @@ await createApp({
 });
 ```
 
-`instructions` is optional server-level orientation, sent on every `initialize` as session-level context. This server uses it to tell the agent which tool is the 80% entry point, that a non-billable/terminated code is a successful `medcode_check_code` result, that the RxNorm drug crosswalks are live (including direct NDC → drug decode), and that the RxClass drug-class directions exist, with a `ci_` relation read as a contraindication and DEA schedules recorded only on drug products and VA classes almost only there.
+Keep `instructions` to a paragraph on `initialize`. Orient callers to decode, UTC validity, release windows, direct historical links, browsing and the distinct CMS, RxNorm and RxClass lookups. Keep multi-step recovery and identifier chains in `skills/medical-codes-guide/SKILL.md`.
 
 ### Session posture and shutdown
 
@@ -211,9 +219,19 @@ src/
   services/
     code-index/
       code-index-service.ts             # Read-only SQLite handle + typed query methods (init/accessor pattern)
-      detect.ts                         # Code-shape auto-detection (which system a raw code belongs to)
+      cms-crosswalk.ts                  # CMS NDC ↔ HCPCS rows and payment-quarter bounds
+      code-miss.ts                      # Retirements, possible completions and scope guidance
+      detect.ts                         # Code shapes and NDC normalization
       echo.ts                           # The 64-character bound on a caller value echoed in a reply or log, and on the code inputs looked up
-      schema.ts                         # Shared DDL + code-shape derivation (imported by service AND build script)
+      index-table.ts                    # Optional table discovery for custom indexes
+      related-drugs.ts                  # Product, ingredient and brand traversals
+      rxclass-names.ts                  # Class-name prefixes and distinct direct member counts
+      schema.ts                         # Shared DDL + code-shape derivation
+      search-query.ts                   # Search terms, variants and drug name patterns
+      search.ts                         # Ranked and date-only search
+      sql-page.ts                       # Offset pages and row probes
+      tabular.ts                        # ICD-10-CM ranges and attributed notes
+      validity.ts                       # UTC billability and date formatting
       types.ts                          # Domain types (SystemId, CodeRow, MapDirection, …)
   mcp-server/
     tools/definitions/
@@ -223,14 +241,24 @@ src/
       map-codes.tool.ts                 # medcode_map_codes
       browse-hierarchy.tool.ts          # medcode_browse_hierarchy
       list-systems.tool.ts              # medcode_list_systems
-      _render.ts                        # Shared format() helpers: the literal()/tableRow() seam for untrusted text, renderCodeLine / renderCodeBlock
+      _pagination.ts                    # Resolve page size and cursor
+      _schema.ts                        # Shared dates and nonblank inputs
+      _render.ts                        # CommonMark literals, tables and code rows
+skills/
+  medical-codes-guide/SKILL.md          # Caller workflows served over MCP
 scripts/
   build-index.ts                        # Build-time ingest — bakes federal source files into data/medical-codes.db
   build-fixture-db.ts                   # Generates the small synthetic fixture DB the tests run against
   ingest/
+    cms-crosswalk.ts                    # Quarterly NDC–HCPCS CSVs
+    code-history.ts                     # ICD-10 conversion links and RxNorm history
+    fetch-rxhistory.ts                  # Build-time RxNav statuses and remap targets
     fetch-rxnav.ts                      # Build-time RxNorm cache from the keyless RxNav API
     fetch-rxclass.ts                    # Build-time RxClass cache (drug classes), keyed on the RxNav cache
     parsers.ts                          # Source-file and cache parsers the build script calls
+    rxhistory-cache.ts                  # Status and remap validation
+    rxnorm-ttys.ts                      # Bundled term types
+    tabular.ts                          # ICD-10-CM tabular XML and PCS position-2 labels
 data/
   medical-codes.db                      # The bundled SQLite + FTS5 index, opened read-only at runtime
 ```
@@ -323,7 +351,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -335,7 +363,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run changelog:build` | Regenerate `CHANGELOG.md` from `changelog/*.md` |
 | `bun run changelog:check` | Verify `CHANGELOG.md` is in sync (used by devcheck) |
 | `bun run bundle` | Build, pack, and clean a `.mcpb` for one-click Claude Desktop install |
-| `bun run scripts/build-index.ts` | **Build-time only.** Bake the bundled `data/medical-codes.db` from extracted federal source files (the script never downloads; fetch RxNorm and RxClass first with the two `scripts/ingest/fetch-*.ts` fetchers). Run on the federal update cadence to refresh; the server never downloads at runtime. |
+| `bun run scripts/build-index.ts` | **Build-time only.** Build `data/medical-codes.db` offline from extracted federal files and caches. Prepare RxNorm, RxClass and RxNorm history with the three `scripts/ingest/fetch-*.ts` scripts. Follow [Building the index](docs/building-the-index.md) for the matching October baseline, tabular and conversion files, and CMS quarterly crosswalk. |
 
 **CI is one file.** `.github/workflows/codeql.yml` (scaffolded) is the only GitHub Actions workflow: CodeQL is GitHub-owned end to end, and the file runs only while the repo's CodeQL *default setup* is turned off. Verification — `devcheck`, tests, the release gates — runs locally; don't add a workflow that re-runs it.
 
@@ -400,7 +428,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). Regex/length constraints: declare them plainly on a `readOnlyHint: true` tool, where the framework reads a refused `''` as unset; on a tool that writes, wrap the field in the `blankAsUnset` helper from `add-tool`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging (this server has no tenant state — the code index is a read-only global)
 - [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch
