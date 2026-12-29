@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-29 · ⚠️ Breaking · 🛡️ Security
+
+January 2027 HCPCS with modifiers and the April 2027 ICD-10 codes, dated so each turns billable on its day. New crosswalks cover drug products, class names and CMS NDC–HCPCS billing units.
+
 ## [0.6.1](changelog/0.6.x/0.6.1.md) — 2026-12-26
 
 Auto-detected V codes now warn when the same spelling could mean something else in ICD-9-CM. The bundled search database is 27.9 MB smaller.
