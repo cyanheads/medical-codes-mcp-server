@@ -1,6 +1,6 @@
 # medical-codes-mcp-server - Directory Structure
 
-Generated on: 2026-12-29 18:48:32
+Generated on: 2026-12-30 01:21:58
 
 ```text
 medical-codes-mcp-server/
@@ -215,6 +215,7 @@ medical-codes-mcp-server/
 │   │   ├── echo-bound.ts
 │   │   ├── get-code-pages.ts
 │   │   ├── index-fixture.ts
+│   │   ├── isolated-index.ts
 │   │   └── tabular-fixture.ts
 │   ├── ingest/
 │   │   ├── parsers.test.ts

@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.1](changelog/0.7.x/0.7.1.md) — 2026-12-29
+
+Bare-eponym search matching, boundary-guarded numbered variants, and a rebuilt FY2027 index carrying CMS ICD-10-PCS Deleted rows, FY2016+ ICD-10 start dates, and the H54 WHO visual impairment table.
+
 ## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-29 · ⚠️ Breaking · 🛡️ Security
 
 January 2027 HCPCS with modifiers and the April 2027 ICD-10 codes, dated so each turns billable on its day. New crosswalks cover drug products, class names and CMS NDC–HCPCS billing units.
