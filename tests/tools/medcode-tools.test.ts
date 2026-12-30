@@ -278,7 +278,7 @@ describe('medcode_search_codes', () => {
     // 1,000 spellings the index reads as one term, then one that matches nothing.
     const spellings = Array.from(
       { length: 999 },
-      (_, i) => `diabetes${i.toString(2).replaceAll('0', '%').replaceAll('1', '.')}`,
+      (_, i) => `diabetes${i.toString(2).replaceAll('0', '%').replaceAll('1', '.')}%`,
     );
     const hits = await runToolContract(searchCodesTool, {
       query: `diabetes ${spellings.slice(0, 999).join(' ')} zzzznotaterm`,
@@ -1905,17 +1905,18 @@ describe('an ICD-10-PCS section value passed back as a code under system ICD10PC
     );
     expect(renderedText(result)).toContain(error.message);
 
-    // A single digit outside the section table is not a possible CPT code.
+    // A single digit outside the section table is not a possible CPT code or RXCUI under ICD10PCS (#120).
     const other = await caught(() =>
       getCodeTool.handler(
         getCodeTool.input.parse({ codes: ['3'], system: 'ICD10PCS' }),
         createMockContext({ errors: getCodeTool.errors }),
       ),
     );
-    expect(other.message).toContain(
-      `No ICD-10-PCS code matches "3" in the bundled release. ${RXCUI_HINT}`,
+    expect(other.message).toBe(
+      'None of the 1 requested code(s) resolved in ICD-10-PCS, the system this call named.',
     );
     expect(other.message).not.toContain('section');
+    expect(other.message).not.toContain('RXCUI');
   });
 
   it.each(['parents', 'children'])(
@@ -1946,9 +1947,7 @@ describe('an ICD-10-PCS section value passed back as a code under system ICD10PC
 
   it('keeps a value that is no section out of CPT guidance', async () => {
     const err = await mapEnvelope({ from: '3', direction: 'parents', system: 'ICD10PCS' });
-    expect(err.message).toBe(
-      `No ICD-10-PCS code matches "3" in the bundled release. ${RXCUI_HINT}`,
-    );
+    expect(err.message).toBe('No bundled code matches "3".');
     // Without a system the value is read as an RXCUI, so the section reading stays out.
     const auto = await mapEnvelope({ from: '0', direction: 'parents' });
     expect(auto.message).toBe(`No RxNorm concept matches "0". ${RXCUI_HINT}`);

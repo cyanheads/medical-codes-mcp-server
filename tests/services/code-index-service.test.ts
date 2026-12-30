@@ -281,7 +281,7 @@ describe('searchFts on a query that repeats a token', () => {
     /** 1,000 distinct spellings that unicode61 reads as the one term `diabetes`. */
     const SPELLINGS = Array.from(
       { length: 1_000 },
-      (_, i) => `diabetes${i.toString(2).replaceAll('0', '%').replaceAll('1', '.')}`,
+      (_, i) => `diabetes${i.toString(2).replaceAll('0', '%').replaceAll('1', '.')}%`,
     );
 
     it('applies the first 1,000 and counts the rest as unapplied', () => {
@@ -1717,7 +1717,7 @@ describe('checkCode with no system names every shape the missed value fits', () 
 
   it('leaves the explicit-system miss of a multi-shape value on the named system', () => {
     expect(missReason('1049631', 'ICD10PCS')).toBe(
-      `No ICD-10-PCS code matches "1049631" in the bundled release. ${RXCUI_HINT}`,
+      'No ICD-10-PCS code matches "1049631" in the bundled release.',
     );
     expect(missReason('1049631', 'RXNORM')).toBe(
       `No RxNorm concept matches "1049631". ${RXCUI_HINT}`,
@@ -2271,13 +2271,13 @@ describe('an ICD-10-PCS section value missed as a code', () => {
   });
 
   it('leaves every other miss of the value as it was', () => {
-    // Not a section in the fixture's axis table.
+    // Not a section in the fixture's axis table; non-RxNorm explicit systems stay plain misses (#120).
     expect(missReason('3', 'ICD10PCS')).toBe(
-      `No ICD-10-PCS code matches "3" in the bundled release. ${RXCUI_HINT}`,
+      'No ICD-10-PCS code matches "3" in the bundled release.',
     );
     // Only an ICD10PCS lookup reads a section.
     expect(missReason('0', 'ICD10CM')).toBe(
-      `No ICD-10-CM code matches "0" in the bundled release. ${RXCUI_HINT}`,
+      'No ICD-10-CM code matches "0" in the bundled release.',
     );
     expect(missReason('0')).toBe(`No RxNorm concept matches "0". ${RXCUI_HINT}`);
   });

@@ -71,17 +71,47 @@ function balancedAnd(terms: readonly string[]): string {
 }
 
 /**
- * unicode61 splits decimals and thousands separators. Recheck expanded strengths in
- * both tiers against the original text so "5 mg" cannot come from "2.5 MG" or "15 MG".
- * The joined spelling retains its original literal substring behavior.
+ * Terms in the leading slice of a query: {@link fullTextMatch} probes this slice first,
+ * and {@link substringClause} adds a cheap `LIKE` prefilter before `lower(...) GLOB` on
+ * these leading terms so full-table scans skip `lower()`/`||` on non-matching rows while
+ * 1,000-term queries stay well under `better-sqlite3`'s 32,766 SQL variable ceiling.
+ */
+const FIRST_PART = 8;
+/** FTS5 MATCH expression guaranteed to return zero rows. */
+const NO_FTS_MATCH = '""';
+
+function boundedGlob(
+  column: string,
+  substring: string,
+  pattern: string,
+  params: string[],
+  prefilter: boolean,
+): string | null {
+  if (Buffer.byteLength(pattern) > MAX_PATTERN_BYTES) return null;
+  if (prefilter) {
+    const fast = likeSubstring(substring);
+    if (!fast) return null;
+    params.push(fast, pattern);
+    return `(${column} LIKE ? ESCAPE '\\' AND (' ' || lower(${column}) || ' ') GLOB ?)`;
+  }
+  params.push(pattern);
+  return `(' ' || lower(${column}) || ' ') GLOB ?`;
+}
+
+/**
+ * unicode61 splits decimals, thousands separators, and punctuation. Recheck expanded
+ * strengths and numbered variants in all tiers so "5 mg" cannot come from "2.5 MG" or
+ * "15 MG" and "e 11" cannot come from "code 11", "E, 11", or "I-1079". Bare eponym
+ * stems match whole words only. The joined spelling keeps its literal substring match.
  */
 function substringClause(tokens: string[], source: 'titles' | 'terms'): Clause {
   const params: string[] = [];
   const clauses: string[] = [];
-  for (const token of tokens) {
+  for (const [i, token] of tokens.entries()) {
     const alt = variant(token);
     const pattern = likeSubstring(token);
     if (!pattern) return { sql: 'FALSE', params: [] };
+    const prefilter = i < FIRST_PART;
     const matches = (column: string) => {
       params.push(pattern);
       const like = `${column} LIKE ? ESCAPE '\\'`;
@@ -89,19 +119,33 @@ function substringClause(tokens: string[], source: 'titles' | 'terms'): Clause {
       if (alt.kind === 'strength') {
         const glob = `*[^0-9.,]${alt.text}*`;
         if (Buffer.byteLength(glob) > MAX_PATTERN_BYTES) return like;
+        if (prefilter) {
+          const fast = likeSubstring(alt.text);
+          if (fast) {
+            params.push(fast, glob);
+            return `(${like} OR (${column} LIKE ? ESCAPE '\\' AND (' ' || lower(${column})) GLOB ?))`;
+          }
+        }
         params.push(glob);
         return `(${like} OR (' ' || lower(${column})) GLOB ?)`;
       }
-      const forms =
-        alt.kind === 'numbered' ? [alt.text, alt.text.replaceAll('-', ' ')] : [alt.text];
-      // The same predicate once per spelling, each bound to its own pattern.
       const alternatives = [like];
+      const forms =
+        alt.kind === 'numbered'
+          ? [alt.text, alt.text.replaceAll('-', ' ')]
+          : alt.kind === 'possessive' && alt.bare
+            ? [alt.text, alt.bare]
+            : [alt.text];
+      const rightBound = alt.kind === 'numbered' ? '[^0-9]' : '[^a-z0-9]';
       for (const form of forms) {
-        const alternate = likeSubstring(form);
-        if (alternate) {
-          alternatives.push(like);
-          params.push(alternate);
-        }
+        const clause = boundedGlob(
+          column,
+          form,
+          `*[^a-z0-9]${form}${rightBound}*`,
+          params,
+          prefilter,
+        );
+        if (clause) alternatives.push(clause);
       }
       return `(${alternatives.join(' OR ')})`;
     };
@@ -114,9 +158,6 @@ function substringClause(tokens: string[], source: 'titles' | 'terms'): Clause {
   return { sql: clauses.length ? balancedAnd(clauses) : 'TRUE', params };
 }
 
-/** Terms in the first part of a query that {@link fullTextMatch} tests. */
-const FIRST_PART = 8;
-
 /**
  * The MATCH expression for `phrases`, or one that matches nothing once a leading part
  * of them does. FTS5 reads every phrase's rows before it joins any, so the parts keep
@@ -127,14 +168,15 @@ function fullTextMatch(
   table: 'cm_terms' | 'codes_fts',
   phrases: readonly string[],
 ): string {
-  const nothing = '""';
   for (let end = FIRST_PART; end < phrases.length; end *= 2) {
     const part = toFtsMatch(phrases.slice(0, end));
     if (!db.query(`SELECT 1 FROM ${table} WHERE ${table} MATCH ? LIMIT 1`).get(part))
-      return nothing;
+      return NO_FTS_MATCH;
   }
-  return toFtsMatch(phrases) ?? nothing;
+  return toFtsMatch(phrases) ?? NO_FTS_MATCH;
 }
+
+const EMPTY_GUARD: Clause = { sql: 'TRUE', params: [] };
 
 /**
  * One ordered stream for offset paging. The first matching note is chosen by source
@@ -163,8 +205,11 @@ export function searchSql(
   const phrases = reader.phrases(tokens);
   if (!phrases.length) return null;
   const match = fullTextMatch(db, 'codes_fts', phrases);
-  const strengths = tokens.filter((token) => variant(token)?.kind === 'strength');
-  const guard = substringClause(strengths, 'titles');
+  const guarded = tokens.filter((token) => {
+    const kind = variant(token)?.kind;
+    return kind === 'strength' || kind === 'numbered';
+  });
+  const guard = match === NO_FTS_MATCH ? EMPTY_GUARD : substringClause(guarded, 'titles');
   const like = substringClause(tokens, 'titles');
   const includeNames = !filters.system || nameOnly.includes(filters.system);
   const longOnly = includeNames
@@ -185,7 +230,8 @@ export function searchSql(
   SELECT c.*, NULL AS ord, 1 AS tier, NULL AS matched_term FROM codes c
   WHERE TRUE${where.sql} AND ${like.sql} AND ${noPrefix}`;
   if ((!filters.system || filters.system === 'ICD10CM') && hasTable(db, 'cm_terms')) {
-    const termGuard = substringClause(strengths, 'terms');
+    const cmMatch = fullTextMatch(db, 'cm_terms', phrases);
+    const termGuard = cmMatch === NO_FTS_MATCH ? EMPTY_GUARD : substringClause(guarded, 'terms');
     const termLike = substringClause(tokens, 'terms');
     // CROSS JOIN reads matched notes first, never every diagnosis row. CASE stops at the
     // first title pattern that fails, where NOT over the conjunction would test them all.
@@ -201,13 +247,7 @@ export function searchSql(
       )
     ) n CROSS JOIN codes c ON c.system='ICD10CM' AND c.code=n.code
     WHERE n.pick=1${where.sql} AND ${noPrefix} AND CASE WHEN ${like.sql} THEN FALSE ELSE TRUE END`;
-    params.push(
-      fullTextMatch(db, 'cm_terms', phrases),
-      ...termGuard.params,
-      ...termLike.params,
-      ...where.params,
-      ...like.params,
-    );
+    params.push(cmMatch, ...termGuard.params, ...termLike.params, ...where.params, ...like.params);
   }
   return {
     sql: `${sql} ORDER BY tier, ord, system, code`,

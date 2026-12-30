@@ -4,10 +4,18 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { getCodeIndexService } from '@/services/code-index/code-index-service.js';
+import {
+  getCodeIndexService,
+  type SystemDateCoverage,
+} from '@/services/code-index/code-index-service.js';
 import { ECHO_MAX_CHARS, echoValue, isOverlong, quoteValue } from '@/services/code-index/echo.js';
 import { MAX_QUERY_TERMS, tokenizeQuery } from '@/services/code-index/search-query.js';
-import { SYSTEM_IDS, SYSTEM_LABELS, SYSTEM_TRAITS } from '@/services/code-index/types.js';
+import {
+  SYSTEM_IDS,
+  SYSTEM_LABELS,
+  SYSTEM_TRAITS,
+  type SystemId,
+} from '@/services/code-index/types.js';
 import { encodeNextCursor, resolvePage } from './_pagination.js';
 import { literal, renderCodeLine, renderHcpcsDates } from './_render.js';
 import { hcpcsCodeDates, nonBlankString } from './_schema.js';
@@ -32,6 +40,134 @@ function termLimitNotice(query: string, unappliedTerms: number) {
   return `A search applies at most ${MAX_TERMS} distinct terms: the first ${applied.toLocaleString('en-US')} of this query’s ${total.toLocaleString('en-US')} were applied, and the rest were not.${why}`;
 }
 
+const ADDED_DATES = 'addition dates (addedDate)';
+const ENDED_DATES = 'termination dates (lastValidDate)';
+
+function joinList(items: readonly string[]): string {
+  if (items.length <= 1) return items[0] ?? '';
+  return `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`;
+}
+
+function systemSubject(list: readonly SystemId[]) {
+  const plural = list.length > 1;
+  return {
+    names: joinList(list.map((s) => SYSTEM_LABELS[s])),
+    doNot: plural ? 'do not' : 'does not',
+    carry: plural ? 'carry' : 'carries',
+    are: plural ? 'are' : 'is',
+  };
+}
+
+/**
+ * Explain an explicit-system search emptied by construction: `billableOnly` on a
+ * system without billing, date filter(s) on a system without those dates, or both.
+ */
+function explicitSystemExclusionNotice(
+  system: SystemId,
+  lacksBilling: boolean,
+  missingAdded: boolean,
+  missingEnded: boolean,
+): string | undefined {
+  if (!lacksBilling && !missingAdded && !missingEnded) return;
+  const label = SYSTEM_LABELS[system];
+  const unit = system === 'RXNORM' ? 'concept' : 'code';
+  if (lacksBilling && !missingAdded && !missingEnded) {
+    return `${label} has no billing concept, so billableOnly excludes every ${label} concept. Drop billableOnly to search ${system}.`;
+  }
+  const filters: string[] = [];
+  if (lacksBilling) filters.push('billableOnly');
+  if (missingAdded) filters.push('addedSince');
+  if (missingEnded) filters.push('endedSince');
+  const filterList = joinList(filters);
+  const missingDatePhrase =
+    missingAdded && missingEnded
+      ? `${ADDED_DATES} or ${ENDED_DATES}`
+      : missingAdded
+        ? ADDED_DATES
+        : ENDED_DATES;
+  const excludeVerb = filters.length === 1 ? 'excludes' : 'exclude';
+  const reason = lacksBilling
+    ? `${label} has no billing concept and does not carry ${missingDatePhrase}`
+    : `${label} ${unit}s do not carry ${missingDatePhrase}`;
+  return `${reason} in this index, so ${filterList} ${excludeVerb} every ${system} ${unit}. Drop ${filterList} to search ${system}.`;
+}
+
+/**
+ * Disclose bundled systems excluded by date filters on a cross-system search.
+ * Separates "all bundled systems lack a requested date" (empties the search by
+ * construction) from partial exclusions appended to empty, non-empty and past-end pages.
+ */
+function crossSystemDateNotice(
+  coverage: ReadonlyMap<SystemId, SystemDateCoverage>,
+  bounds: { addedSince?: string; endedSince?: string },
+): { allExcluded?: string; partialExcluded?: string } {
+  if (!coverage.size || (!bounds.addedSince && !bounds.endedSince)) return {};
+  const onlyAdded: SystemId[] = [];
+  const onlyEnded: SystemId[] = [];
+  const both: SystemId[] = [];
+  for (const [system, cov] of coverage) {
+    const noAdded = Boolean(bounds.addedSince) && !cov.addedDate;
+    const noEnded = Boolean(bounds.endedSince) && !cov.lastValidDate;
+    if (noAdded && noEnded) both.push(system);
+    else if (noAdded) onlyAdded.push(system);
+    else if (noEnded) onlyEnded.push(system);
+  }
+  if (!onlyAdded.length && !onlyEnded.length && !both.length) return {};
+
+  const allLackingAdded =
+    Boolean(bounds.addedSince) && onlyAdded.length + both.length === coverage.size;
+  const allLackingEnded =
+    Boolean(bounds.endedSince) && onlyEnded.length + both.length === coverage.size;
+  if (allLackingAdded || allLackingEnded) {
+    if (allLackingAdded && allLackingEnded) {
+      return {
+        allExcluded: `No bundled system in this index carries ${ADDED_DATES} or ${ENDED_DATES}, so addedSince and endedSince exclude every code. Drop addedSince and endedSince to search this index.`,
+      };
+    }
+    const [missing, filter, extraMissing, extraFilter] = allLackingAdded
+      ? [ADDED_DATES, 'addedSince', ENDED_DATES, 'endedSince']
+      : [ENDED_DATES, 'endedSince', ADDED_DATES, 'addedSince'];
+    const base = `No bundled system in this index carries ${missing}, so ${filter} excludes every code. Drop ${filter} to search this index.`;
+    if (!both.length) return { allExcluded: base };
+    const { names, doNot, are } = systemSubject(both);
+    return {
+      allExcluded: `${base} ${names} ${doNot} carry ${extraMissing} and ${are} also excluded by ${extraFilter}.`,
+    };
+  }
+
+  const clauses: string[] = [];
+  if (onlyAdded.length) {
+    const { names, doNot, are } = systemSubject(onlyAdded);
+    clauses.push(
+      `${names} ${doNot} carry ${ADDED_DATES} in this index and ${are} excluded by addedSince`,
+    );
+  }
+  if (onlyEnded.length) {
+    const { names, doNot, are } = systemSubject(onlyEnded);
+    const scope = clauses.length ? '' : ' in this index';
+    clauses.push(
+      `${names} ${doNot} carry ${ENDED_DATES}${scope} and ${are} excluded by endedSince`,
+    );
+  }
+  if (both.length) {
+    const { names, doNot, carry, are } = systemSubject(both);
+    if (!clauses.length) {
+      clauses.push(
+        `${names} ${doNot} carry ${ADDED_DATES} or ${ENDED_DATES} in this index and ${are} excluded by addedSince and endedSince`,
+      );
+    } else {
+      const neither =
+        onlyAdded.length && onlyEnded.length
+          ? 'neither'
+          : onlyEnded.length
+            ? `neither ${ADDED_DATES} nor termination dates`
+            : `neither addition dates nor ${ENDED_DATES}`;
+      clauses.push(`${names} ${carry} ${neither} and ${are} excluded by addedSince and endedSince`);
+    }
+  }
+  return { partialExcluded: `${clauses.join('; ')}.` };
+}
+
 /** Decode only whole inputs the same index actually holds. */
 function codeHint(query: string) {
   if (!query || isOverlong(query)) return;
@@ -48,7 +184,7 @@ function codeHint(query: string) {
 export const searchCodesTool = tool('medcode_search_codes', {
   title: 'Search Medical Codes',
   description:
-    'Find US medical codes by description or by date. Supply query, addedSince or endedSince. Text search ranks token prefixes before substrings (neuropathy also finds polyneuropathy), then searches individual ICD-10-CM inclusion terms when indexed. Each result gives the official title and, for inclusion-only hits, matchedTerm. RxNorm matches drug names only. Filter by system, billableOnly or chapter (ICD-10-CM first letter, PCS section, HCPCS range or MODIFIER, RxNorm term type). Without query, results sort by added date if requested, else last valid date, then system and code. Pass nextCursor as cursor with the same filters for the next page. Check notices for expired releases. To decode a known code use medcode_get_code.',
+    'Find US medical codes by description or by date. Supply query, addedSince or endedSince. Text search ranks token prefixes before substrings (neuropathy also finds polyneuropathy), then searches individual ICD-10-CM inclusion terms when indexed. Each result gives the official title and, for inclusion-only hits, matchedTerm. RxNorm matches drug names only. Filter by system, billableOnly or chapter (ICD-10-CM first letter, PCS section, HCPCS range or MODIFIER, RxNorm term type). Without query, results sort by added date if requested, else last valid date, then system and code. Pass nextCursor as cursor with the same filters for the next page. Check notices for excluded systems and expired releases. To decode a known code use medcode_get_code.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   sourceUrl: SOURCE_URL,
 
@@ -57,13 +193,13 @@ export const searchCodesTool = tool('medcode_search_codes', {
       query: nonBlankString('query')
         .optional()
         .describe(
-          `Clinical description, e.g. "type 2 diabetes with neuropathy". Required unless a date bound is supplied. Must not be blank or whitespace-only. Punctuation separates words. All terms must match, ignoring "the" beside other terms and accepting forms like 500mg, covid19 and parkinsons. Only the first ${MAX_TERMS} distinct terms apply, counting each word in a term like 2.5, with a notice for the rest.`,
+          `Clinical description, e.g. "type 2 diabetes with neuropathy". Required unless a date bound is supplied. Must not be blank or whitespace-only. Punctuation separates words, stripping trailing periods while keeping decimals. All terms must match, ignoring "the" beside other terms and accepting forms like 500mg, covid19, parkinsons and hodgkins. Only the first ${MAX_TERMS} distinct terms apply, counting each word in a term like 2.5, with a notice for the rest.`,
         ),
       addedSince: dateBound.describe(
-        'Include codes with a known addedDate on or after this YYYY-MM-DD date. Blank means omitted.',
+        'Include codes with a known addedDate on or after this YYYY-MM-DD date (HCPCS and FY2016+ ICD-10 conversion-table additions and midyear updates; pre-FY2016 ICD-10 baseline codes are null, and RxNorm carries no addition dates). Blank means omitted.',
       ),
       endedSince: dateBound.describe(
-        'Include codes with a known lastValidDate on or after this YYYY-MM-DD date, including future dates. Blank means omitted.',
+        'Include codes with a known lastValidDate on or after this YYYY-MM-DD date, including future dates (HCPCS only; ICD-10 and RxNorm carry no termination dates here). Blank means omitted.',
       ),
       system: z
         .enum(SYSTEM_IDS)
@@ -181,7 +317,7 @@ export const searchCodesTool = tool('medcode_search_codes', {
       .string()
       .optional()
       .describe(
-        `Guidance on an empty page, including invalid chapter filters, code or NDC queries, RxNorm billing filters and exhausted cursors. Includes expired releases and discloses when terms past the ${MAX_TERMS}-term limit were not applied.`,
+        `Guidance on an empty page, including invalid chapter filters, code or NDC queries, RxNorm billing filters, missing date fields and exhausted cursors. Also discloses bundled systems excluded by date filters, expired releases and terms past the ${MAX_TERMS}-term limit.`,
       ),
   },
 
@@ -248,6 +384,11 @@ export const searchCodesTool = tool('medcode_search_codes', {
 
     // The notice is one field, so the term-limit disclosure leads any other notice.
     const clamped = unappliedTerms ? termLimitNotice(query, unappliedTerms) : undefined;
+    const hasDateBound = Boolean(bounds.addedSince || bounds.endedSince);
+    const coverage =
+      hasDateBound && (!input.system || codes.length === 0) ? svc.dateCoverage() : undefined;
+    const dateNotice =
+      !input.system && coverage ? crossSystemDateNotice(coverage, bounds) : undefined;
 
     if (codes.length === 0) {
       // An empty page past the first has two causes the notice must not conflate: a
@@ -257,14 +398,27 @@ export const searchCodesTool = tool('medcode_search_codes', {
         page.offset > 0 && svc.searchFts(input.query, { ...filters, limit: 1 }).codes.length > 0;
       const { system } = input;
       const inSystem = system ? ` in ${system}` : '';
-      // billableOnly against a system with no billing concept empties the search by
-      // construction — broader terms cannot help, so name the filter as the cause.
       const subject = query ? quoteValue(query) : 'the date filters';
+      const systemCoverage = system ? coverage?.get(system) : undefined;
+      const explicitExcluded = system
+        ? explicitSystemExclusionNotice(
+            system,
+            input.billableOnly && !SYSTEM_TRAITS[system].billing,
+            Boolean(bounds.addedSince && systemCoverage && !systemCoverage.addedDate),
+            Boolean(bounds.endedSince && systemCoverage && !systemCoverage.lastValidDate),
+          )
+        : undefined;
       let empty: string;
+      let trailingExclusion: string | undefined;
       if (pastEnd) {
         empty = `${query ? `${subject} matches` : 'The date filters match'} codes${inSystem}, but this page starts past the last result. Re-call without a cursor to start from the first page.`;
-      } else if (input.billableOnly && system && !SYSTEM_TRAITS[system].billing) {
-        empty = `${SYSTEM_LABELS[system]} has no billing concept, so billableOnly excludes every ${SYSTEM_LABELS[system]} concept. Drop billableOnly to search ${system}.`;
+        trailingExclusion = dateNotice?.partialExcluded;
+      } else if (explicitExcluded) {
+        // Filters against a system lacking billing or the requested date field empty
+        // the search by construction — broader terms or wider dates cannot help.
+        empty = explicitExcluded;
+      } else if (dateNotice?.allExcluded) {
+        empty = dateNotice.allExcluded;
       } else {
         const chapterHint = chapter ? svc.chapterGuidance(chapter, system) : undefined;
         const hint = [chapterHint, codeHint(query)].filter(Boolean).join(' ');
@@ -272,14 +426,17 @@ export const searchCodesTool = tool('medcode_search_codes', {
           ? 'Broaden the terms, drop the filters, or try clinical synonyms.'
           : 'Widen the dates or drop other filters.';
         empty = `No codes matched ${subject}${inSystem}. ${hint || advice}`;
+        trailingExclusion = dateNotice?.partialExcluded;
       }
-      ctx.enrich.notice([clamped, empty, expiry].filter(Boolean).join(' '));
+      ctx.enrich.notice([clamped, empty, trailingExclusion, expiry].filter(Boolean).join(' '));
       ctx.log.info(pastEnd ? 'Search page past the last result' : 'Search returned no matches', {
         query: echoValue(input.query ?? ''),
       });
       return { codes };
     }
-    if (clamped || expiry) ctx.enrich.notice([clamped, expiry].filter(Boolean).join(' '));
+    if (clamped || dateNotice?.partialExcluded || expiry) {
+      ctx.enrich.notice([clamped, dateNotice?.partialExcluded, expiry].filter(Boolean).join(' '));
+    }
 
     ctx.log.info('Search completed', { query: echoValue(input.query ?? ''), count: codes.length });
     return { codes };

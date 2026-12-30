@@ -11,7 +11,7 @@ export const lastValidDateSchema = z.iso
   .date()
   .nullable()
   .describe(
-    'CMS HCPCS termination date, the last day the code may be used, in YYYY-MM-DD. Null when no date is on record or the system is outside HCPCS.',
+    'CMS HCPCS termination date, the last day the code may be used, in YYYY-MM-DD (HCPCS only). Null when no date is on record or for ICD-10 and RxNorm.',
   );
 
 /** The code's own dates, independent of the overall release window. */
@@ -20,7 +20,7 @@ export const hcpcsCodeDates = {
     .date()
     .nullable()
     .describe(
-      'First valid date (YYYY-MM-DD) from the HCPCS file or an ICD-10 update. Null when the source does not establish a date.',
+      'First valid date (YYYY-MM-DD) from HCPCS or an ICD-10 FY2016+ conversion-table addition or midyear update. Null for pre-FY2016 ICD-10 baseline codes, RxNorm, or undated rows.',
     ),
   lastValidDate: lastValidDateSchema,
 };

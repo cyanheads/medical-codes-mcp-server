@@ -296,6 +296,12 @@ function resolveDbPath(): string {
   return join(here, '..', '..', '..', 'data', FALLBACK_DB_FILENAME);
 }
 
+/** Whether a bundled system carries addition and/or termination dates in the open index. */
+export interface SystemDateCoverage {
+  addedDate: boolean;
+  lastValidDate: boolean;
+}
+
 /**
  * Read-only handle over the bundled medical-codes index. Constructed once in
  * `setup()`. All query methods are synchronous SQLite reads — fast enough to
@@ -306,6 +312,7 @@ export class CodeIndexService {
   readonly dbPath: string;
   private readonly rowByCode: SqliteStatement;
   private readonly classNames: RxClassNames;
+  private systemDates?: ReadonlyMap<SystemId, SystemDateCoverage>;
 
   private constructor(db: SqliteDb, dbPath: string) {
     this.db = db;
@@ -856,6 +863,31 @@ export class CodeIndexService {
   /** Explain a chapter that no row in scope carries, independently of the other filters. */
   chapterGuidance(chapter: string, system?: SystemId): string | undefined {
     return chapterGuidance(this.db, chapter, system);
+  }
+
+  /**
+   * Whether each bundled system carries at least one `effective` (`addedDate`) or
+   * `terminated` (`lastValidDate`) date in this index, computed lazily once in
+   * canonical `SYSTEM_IDS` order.
+   */
+  dateCoverage(): ReadonlyMap<SystemId, SystemDateCoverage> {
+    if (!this.systemDates) {
+      const hasEffective = this.db.query(
+        'SELECT 1 AS hit FROM codes WHERE system = ? AND effective IS NOT NULL LIMIT 1',
+      );
+      const hasTerminated = this.db.query(
+        'SELECT 1 AS hit FROM codes WHERE system = ? AND terminated IS NOT NULL LIMIT 1',
+      );
+      const map = new Map<SystemId, SystemDateCoverage>();
+      for (const { system } of this.listSystems()) {
+        map.set(system, {
+          addedDate: Boolean(hasEffective.get(system)),
+          lastValidDate: Boolean(hasTerminated.get(system)),
+        });
+      }
+      this.systemDates = map;
+    }
+    return this.systemDates;
   }
 
   /**
