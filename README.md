@@ -94,11 +94,11 @@ For paged results, keep the request unchanged and pass `nextCursor` as `cursor` 
 
 ### `medcode_search_codes` <sub>tool</sub>
 
-- Supply `query`, `addedSince` or `endedSince`. Both dates are inclusive lower bounds (`YYYY-MM-DD`) on known dates, combine with each other and text, and include future dates.
+- Supply `query`, `addedSince` or `endedSince`. Both dates are inclusive lower bounds (`YYYY-MM-DD`) on known dates, combine with each other and text, and include future dates. ICD-10 `addedDate` covers FY2016+ conversion-table additions and midyear updates; `lastValidDate` is HCPCS-only; RxNorm carries neither.
 - Without text, results sort by added date if requested, otherwise by last valid date, then system and code. With text, title prefixes rank before substring matches, followed by direct ICD-10-CM inclusion matches with `matchedTerm`.
-- All terms must match. Punctuation generally separates words, “the” drops beside other terms, and variants like `500mg`, `covid19` and `parkinsons` work. At most 1,000 distinct terms apply, counting each word in a term like `2.5`. A notice discloses the rest.
+- All terms must match. Punctuation generally separates words, trailing sentence periods are stripped while decimals stay intact, “the” drops beside other terms, and variants like `500mg`, `covid19`, `parkinsons` and bare eponyms such as `hodgkins` or `downs` work. At most 1,000 distinct terms apply, counting each word in a term like `2.5`. A notice discloses the rest.
 - Filter by `system`, `billableOnly` or `chapter` (CM first letter, PCS section, HCPCS letter or `MODIFIER`, RxNorm term type). `billableOnly` excludes headers, modifiers, future and ended codes and all RxNorm concepts.
-- Check `effectiveQuery`, `appliedFilters` and any `notice` on an empty page. The chapter echo is limited to 64 characters plus `…`. Search results paginate.
+- Check `effectiveQuery`, `appliedFilters` and any `notice` (systems excluded by date filters, expired releases, invalid chapters, pasted codes, or term limits). The chapter echo is limited to 64 characters plus `…`. Search results paginate.
 
 ---
 
@@ -106,7 +106,7 @@ For paged results, keep the request unchanged and pass `nextCursor` as `cursor` 
 
 - `status` is `valid_billable`, `valid_header`, `valid_not_billable`, `valid` (current RxNorm) or `terminated`. Read `whyNot` for future starts, modifiers, headers, scheduled changes and retirements. RxNorm always has `billable: null`.
 - `releaseId`, `effectiveStart` and `effectiveEnd` describe the release. Individual dates govern the verdict on the current UTC day. The HCPCS `lastValidDate` is inclusive. A modifier is never billable alone.
-- A recorded ICD-10 retirement or inactive RXCUI checks as `terminated`. A five-digit RXCUI needs `system: "RXNORM"`, since a bare one is usually a CPT code. Verify every `replacedBy` target individually, including absent or inactive ones. Current membership takes precedence.
+- A recorded ICD-10 retirement or inactive RXCUI checks as `terminated`. A five-digit RXCUI needs `system: "RXNORM"`, since a bare one is usually a CPT code. Verify every `replacedBy` target individually, including absent or inactive ones; retired codes with no equivalent (`NoPCS` or obsolete RXCUIs) omit `replacedBy`. Current membership takes precedence.
 - For `ambiguous_system` retry with `system`. An `unknown_code` message may point to another system, an incomplete code’s ancestor, or an out-of-scope spelling. Decode NDCs with `medcode_get_code` instead.
 
 ---

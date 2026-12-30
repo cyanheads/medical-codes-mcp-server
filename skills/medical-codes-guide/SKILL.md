@@ -4,7 +4,7 @@ description: Use medcode_* to decode US claims, check release and code dates, re
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.4"
+  version: "1.5"
 ---
 
 ## Scope
@@ -13,7 +13,7 @@ The offline index covers one ICD-10-CM and ICD-10-PCS fiscal year, one HCPCS Lev
 
 Check scope before looking for an equivalent.
 
-- **CPT / HCPCS Level I and CDT.** Misses can flag five digits, four digits followed by A, F, M, T or U, or a dental code shaped like `D0120`. Shape alone cannot establish membership. Never substitute a Level II or PCS code for CPT.
+- **CPT / HCPCS Level I and CDT.** Misses can flag five digits, four digits followed by A, F, M, T or U, two-digit CPT modifiers (all bundled HCPCS Level II modifiers contain a letter), or a dental code shaped like `D0120`. Shape alone cannot establish membership. Never substitute a Level II or PCS code for CPT.
 - **SNOMED CT, LOINC, ICD-9-CM, ICD-11, the WHO ICD-10 base, MS-DRG, and ATC drug classes.** A dotted all-digit value such as `250.00`, `724.2`, or `00.1`, or an external-cause code such as `E880.9`, has ICD-9-CM form. Both `medcode_get_code` and `medcode_check_code` identify these forms as outside the bundle, including with an explicit `system`. Description search and drug-name mapping read their inputs as text.
 - **ICD-9-CM V codes.** Confirm the coding system in the source record. A `notice` or miss reason flags a possible spelling overlap. It cannot establish which system the record used. For example, `V77.6` resolves to an ICD-10-CM injury header even if the record came from an older screening visit. If the record used ICD-9-CM, search the original description with `medcode_search_codes` and read each full title. A wording match can describe a narrower condition. Never present it as an equivalent code.
 - **Historical claims.** Conversion and remap links cover selected retirements. The server cannot reconstruct a prior release or infer a procedure from a diagnosis.
@@ -43,9 +43,9 @@ Check scope before looking for an equivalent.
 
 ### Wording a search
 
-- Start `medcode_search_codes` with two or three words. All terms must match, except “the” beside other words. Try “diabetes kidney” for `E11.2`. Most punctuation separates terms. `OR` is a word and `-neuropathy` still requires neuropathy. Joined forms such as `500mg`, `covid19` and `parkinsons` work.
+- Start `medcode_search_codes` with two or three words. All terms must match, except “the” beside other words. Try “diabetes kidney” for `E11.2`. Most punctuation separates terms, and trailing periods are stripped while decimals stay intact. `OR` is a word and `-neuropathy` still requires neuropathy. Joined forms such as `500mg`, `covid19`, `parkinsons` and bare eponyms such as `hodgkins` or `downs` work.
 - Read the full title. “type 2 diabetes mellitus” can find `E10.A2`, a type 1 diagnosis with stage 2 in its title. CM inclusion matches follow title matches. Compare `matchedTerm` and title for “kidney stone” — both `N20.0` and a personal history (`Z87.442`) can match. No general synonym expansion applies.
-- If nothing matches, read `notice` before broadening. Decode a recognized identifier with `medcode_get_code`. For a bad `chapter` filter use a returned value. In CM this is the code’s first letter, in PCS the section character, in HCPCS a letter or `MODIFIER`, and in RxNorm the term type. Drop `billableOnly` for RxNorm.
+- If nothing matches, read `notice` before broadening. Decode a recognized identifier with `medcode_get_code`. For a bad `chapter` filter use a returned value. In CM this is the code’s first letter, in PCS the section character, in HCPCS a letter or `MODIFIER`, and in RxNorm the term type. Drop `billableOnly` for RxNorm, or drop date filters on systems a notice reports without those dates.
 - Brand names match RxNorm only. HCPCS drug descriptors use the generic name and billing unit. For a brand's HCPCS code, take its ingredient from `rxcui_to_ingredients` (Keytruda `1657751` → pembrolizumab) and search HCPCS for that.
 - For PCS, use operation and approach terms. “resection appendix percutaneous endoscopic” finds `0DTJ4ZZ`.
 
@@ -55,12 +55,12 @@ Check scope before looking for an equivalent.
 2. For CM, `includeNotes` adds exclusions, sequencing instructions, seventh-character guidance and other tabular text. Read `from` and keep lead lines with their items. `E11.65` inherits instructions from `E11`. Only the requested code contributes `inclusionTerm` entries. A notice about unavailable notes means the index lacks that data.
 3. For one level use `medcode_map_codes` with `children`. When `childrenTruncated` is true on decode, start that walk at the original code. For every currently billable code underneath, page `billable_descendants`. A text search can include other families.
 4. For incomplete prefixes, use the ancestor and system in the error. `S82.66X` suggests children of `S82.66`, including `S82.66XA`. Real intermediate codes can remain (`T36.0X` → `T36.0X1` → `T36.0X1A`). Never supply missing letters or digits by guesswork.
-5. To review additions or scheduled ends, search with `addedSince` or `endedSince` alone. Both bounds are inclusive and exclude unknown dates. `endedSince` includes future ends. HCPCS procedures remain valid through `lastValidDate`. Check `addedDate` before assuming they have started.
+5. To review additions or scheduled ends, search with `addedSince` or `endedSince` alone. Both bounds are inclusive and exclude unknown dates. `addedDate` covers HCPCS and FY2016+ ICD-10 conversion-table additions and midyear updates (pre-FY2016 ICD-10 baseline codes and RxNorm carry none); `lastValidDate` is HCPCS-only. Check `notice` for excluded systems. `endedSince` includes future ends. HCPCS procedures remain valid through `lastValidDate`. Check `addedDate` before assuming they have started.
 
 ### Following retirement links
 
 - For a historical CM, PCS or RxNorm miss, use `medcode_check_code`. A recorded retirement returns `terminated`. Pass `system: "RXNORM"` for a five-digit RXCUI. A bare five-digit miss names CPT first (`93000` is an ECG as well as a retired brand). Partial decodes put these values in `notFound`. A hierarchy or RXCUI mapping can return `no_mapping` with the same history.
-- Check each `replacedBy` target separately in its own system. `S02.62XA` has three direct targets. A target can itself be absent or inactive. An RXCUI can be `Obsolete` or `NotCurrent` with no successor, or `Remapped` to several IDs. Preserve the status and any missing name.
+- Check each `replacedBy` target separately in its own system. `S02.62XA` has three direct targets. A target can itself be absent or inactive. An RXCUI can be `Obsolete` or `NotCurrent` with no successor, or `Remapped` to several IDs. A retired ICD-10-PCS code marked `NoPCS` has no equivalent and omits `replacedBy`; search current procedures with `medcode_search_codes` in `ICD10PCS`. Preserve the status and any missing name.
 - A code that remains as a header still resolves. Walk its children. For ended HCPCS codes search by descriptor and verify the dates of each candidate. `C9027` and `J9271` share a description, but `C9027` ended in 2015.
 
 ### Drug name → product → NDCs
