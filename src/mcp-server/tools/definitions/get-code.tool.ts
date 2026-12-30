@@ -23,7 +23,7 @@ import {
   V_CODE_NOTE,
 } from '@/services/code-index/code-index-service.js';
 import { noMatch } from '@/services/code-index/code-miss.js';
-import { isIcd9cmForm, isPossibleIcd9cmVCode } from '@/services/code-index/detect.js';
+import { isIcd9cmForm, isPossibleIcd9cmVCode, isRxcuiForm } from '@/services/code-index/detect.js';
 import {
   ECHO_MAX_CHARS,
   echoValue,
@@ -31,6 +31,7 @@ import {
   overlongReason,
   quoteValue,
 } from '@/services/code-index/echo.js';
+import { storageCode } from '@/services/code-index/schema.js';
 import { CM_NOTE_TYPES } from '@/services/code-index/tabular.js';
 import {
   type CodeRow,
@@ -421,7 +422,7 @@ export const getCodeTool = tool('medcode_get_code', {
           return;
         }
         const detail = svc.explainCodeMiss(raw.trim(), input.system);
-        if (detail?.kind === 'cpt' && /^\d{5}$/.test(raw.trim())) {
+        if (detail?.kind === 'cpt' && isRxcuiForm(raw) && /^\d{5}$/.test(storageCode(raw))) {
           outOfScope.push(raw.trim());
           notFound.push({ code: echoValue(raw), reason: `${reason} ${svc.outOfScopeNote()}` });
           return;
