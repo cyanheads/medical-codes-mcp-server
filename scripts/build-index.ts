@@ -58,7 +58,12 @@ import { fileURLToPath } from 'node:url';
 
 import { createDbWriter, type DbWriter } from './_db-writer.ts';
 import { ingestCrosswalk } from './ingest/cms-crosswalk.ts';
-import { ingestCodeHistory, pcsNewCodes } from './ingest/code-history.ts';
+import {
+  cmNewCodes,
+  findCmConversionFile,
+  ingestCodeHistory,
+  pcsNewCodes,
+} from './ingest/code-history.ts';
 import {
   hcpcsRelease,
   hcpcsSectionRows,
@@ -116,6 +121,14 @@ function ingestIcd10cm(w: DbWriter, dir: string, fy: string): boolean {
   const file = findFile(dir, 'icd10cm-order', 'icd10cm_order');
   if (!file) return false;
   const rows = parseIcd10cmOrder(readFileSync(file, 'utf-8'));
+  const cmConversion = findCmConversionFile(dir, fy);
+  if (cmConversion) {
+    const added = new Map(cmNewCodes(cmConversion).map((row) => [row.code, row.effective]));
+    for (const row of rows) {
+      const start = added.get(row.code);
+      if (start) row.effective = start;
+    }
+  }
   // Pair the April order file with the October baseline. A new header is
   // billable before April only if October actually listed it as a leaf.
   const baseline = findFile(join(dir, 'october'), 'icd10cm-order', 'icd10cm_order');
@@ -123,10 +136,19 @@ function ingestIcd10cm(w: DbWriter, dir: string, fy: string): boolean {
     const prior = new Map(
       parseIcd10cmOrder(readFileSync(baseline, 'utf8')).map((row) => [row.code, row]),
     );
+    const midyear = `${fy}0401`;
     for (const row of rows) {
       const previous = prior.get(row.code);
-      if (!previous) row.effective = `${fy}0401`;
-      else if (previous.billable && row.header) row.headerFrom = `${fy}0401`;
+      if (!previous) {
+        if (row.effective && row.effective !== midyear) {
+          throw new Error(
+            `Conflicting ICD-10-CM effective dates for ${row.code}: ${row.effective} vs ${midyear}`,
+          );
+        }
+        row.effective = midyear;
+      } else if (previous.billable && row.header) {
+        row.headerFrom = midyear;
+      }
       prior.delete(row.code);
     }
     if (prior.size)
@@ -160,21 +182,37 @@ function ingestIcd10pcs(w: DbWriter, dir: string, fy: string): boolean {
   const file = findFile(dir, 'icd10pcs_order', 'icd10pcs-order');
   if (!file) return false;
   const rows = parseIcd10pcsOrder(readFileSync(file, 'utf-8'));
+  const pcsConversion = join(dir, 'icd10pcs_conversion_table.txt');
+  const hasPcsConversion = existsSync(pcsConversion);
+  if (hasPcsConversion) {
+    const changes = new Map<string, string>();
+    for (const { code, effective } of pcsNewCodes(pcsConversion)) {
+      const previous = changes.get(code);
+      if (previous && previous !== effective) {
+        throw new Error(
+          `Conflicting ICD-10-PCS effective dates for ${code}: ${previous} vs ${effective}`,
+        );
+      }
+      changes.set(code, effective);
+    }
+    for (const row of rows) {
+      const start = changes.get(row.code);
+      if (start) row.effective = start;
+    }
+  }
   const baseline = findFile(join(dir, 'october'), 'icd10pcs_order', 'icd10pcs-order');
   if (baseline) {
+    if (!hasPcsConversion) {
+      throw new Error(`Missing ${pcsConversion} required to date new April ICD-10-PCS codes`);
+    }
     const prior = new Set(
       parseIcd10pcsOrder(readFileSync(baseline, 'utf8')).map((row) => row.code),
     );
-    const changes = new Map<string, string>();
-    for (const { code, effective } of pcsNewCodes(join(dir, 'icd10pcs_conversion_table.txt'))) {
-      const previous = changes.get(code);
-      if (!previous || effective > previous) changes.set(code, effective);
-    }
     for (const row of rows) {
       if (prior.delete(row.code) || !row.billable) continue;
-      const start = changes.get(row.code);
-      if (!start) throw new Error(`Missing conversion date for new ICD-10-PCS code ${row.code}`);
-      row.effective = start;
+      if (!row.effective) {
+        throw new Error(`Missing conversion date for new ICD-10-PCS code ${row.code}`);
+      }
     }
     if (prior.size)
       throw new Error(

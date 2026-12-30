@@ -8,7 +8,6 @@ import { join } from 'node:path';
 import { parse } from 'csv-parse/sync';
 import { z } from 'zod';
 import { storageCode } from '../../src/services/code-index/schema.ts';
-import { formatDate } from '../../src/services/code-index/validity.ts';
 import { readRemaps, STATUSES, statusConcepts } from './rxhistory-cache.ts';
 
 const cmCode = /^[A-Z][A-Z0-9]{2}(?:\.?[A-Z0-9]{1,4})?$/;
@@ -65,6 +64,83 @@ export function pcsNewCodes(file: string) {
   return rows;
 }
 
+/** Deleted rows carry retired PCS codes and their direct equivalents (empty string for NoPCS). */
+function pcsDeletedCodes(file: string) {
+  const rows: { code: string; target: string; effective: string }[] = [];
+  for (const row of conversionRows(file, false)) {
+    const change = row[5];
+    if (change === 'New' || change === 'Revised') continue;
+    const target = row[0]?.trim();
+    const deleted = row[3]?.trim();
+    const year = row[2]?.trim();
+    const monthDay = row[7]?.trim();
+    if (
+      change !== 'Deleted' ||
+      row.length !== 8 ||
+      !target ||
+      !(target === 'NoPCS' || pcsCode.test(target)) ||
+      !deleted ||
+      !pcsCode.test(deleted) ||
+      !year ||
+      !/^\d{4}$/.test(year) ||
+      !monthDay ||
+      !/^\d{2}\.\d{2}$/.test(monthDay)
+    )
+      throw new Error(`Invalid PCS conversion for ${deleted || target || '(empty)'}`);
+    const effective = cmsDate.parse(`${year}-${monthDay.replaceAll('.', '-')}`);
+    rows.push({
+      code: deleted,
+      target: target === 'NoPCS' ? '' : target,
+      effective,
+    });
+  }
+  return rows;
+}
+
+/** Locate the single FY ICD-10-CM conversion CSV in `dir`, if present. */
+export function findCmConversionFile(dir: string, fy: string): string | undefined {
+  if (!existsSync(dir)) return;
+  const matches = readdirSync(dir).filter(
+    (name) =>
+      name.toUpperCase().includes(`ICD-10-CM-CONVERSION-TABLE-FY${fy}`) && /\.csv$/i.test(name),
+  );
+  if (matches.length > 1) throw new Error(`Multiple FY${fy} ICD-10-CM conversion files`);
+  return matches[0] ? join(dir, matches[0]) : undefined;
+}
+
+/** Validated ICD-10-CM conversion rows shared by predecessor links and code start dates. */
+function cmConversionEntries(file: string) {
+  const rows: { code: string; date: string; previous: string }[] = [];
+  for (const row of conversionRows(file, true)) {
+    const target = row[0]?.trim();
+    if (row.every((cell) => !cell) || target?.startsWith('Total New Codes')) continue;
+    if (!target || !cmCode.test(target) || row.length !== 3)
+      throw new Error(`Invalid CM conversion for ${target}`);
+    rows.push({
+      code: storageCode(target),
+      date: effectiveDate(row[1] ?? ''),
+      previous: row[2] ?? '',
+    });
+  }
+  return rows;
+}
+
+/** Current ICD-10-CM codes and their YYYYMMDD effective dates from the FY conversion CSV. */
+export function cmNewCodes(file: string): { code: string; effective: string }[] {
+  const dates = new Map<string, string>();
+  for (const { code, date } of cmConversionEntries(file)) {
+    const effective = date.replaceAll('-', '');
+    const previous = dates.get(code);
+    if (previous && previous !== effective) {
+      throw new Error(
+        `Conflicting ICD-10-CM effective dates for ${code}: ${previous} vs ${effective}`,
+      );
+    }
+    dates.set(code, effective);
+  }
+  return Array.from(dates, ([code, effective]) => ({ code, effective }));
+}
+
 function ingestConversions(db: Database, file: string, system: 'ICD10CM' | 'ICD10PCS') {
   db.run(`CREATE TABLE IF NOT EXISTS icd_conversion(
     system TEXT NOT NULL,code TEXT NOT NULL,target TEXT NOT NULL,effective TEXT NOT NULL,
@@ -72,23 +148,16 @@ function ingestConversions(db: Database, file: string, system: 'ICD10CM' | 'ICD1
   const insert = db.prepare('INSERT INTO icd_conversion VALUES(?,?,?,?) ON CONFLICT DO NOTHING');
   let count = 0;
   if (system === 'ICD10CM') {
-    for (const row of conversionRows(file, true)) {
-      const target = row[0]?.trim();
-      if (row.every((cell) => !cell) || target?.startsWith('Total New Codes')) continue;
-      if (!target || !cmCode.test(target) || row.length !== 3)
-        throw new Error(`Invalid CM conversion for ${target}`);
-      const date = effectiveDate(row[1] ?? '');
-      for (const token of (row[2] ?? '').split(/[,;&\n]|\band\b|\bor\b| \/ /i)) {
+    for (const { code: target, date, previous } of cmConversionEntries(file)) {
+      for (const token of previous.split(/[,;&\n]|\band\b|\bor\b| \/ /i)) {
         const code = token.trim();
         // A range, category reference or None supplies no explicit predecessor.
-        if (cmCode.test(code))
-          count += insert.run(system, storageCode(code), storageCode(target), date).changes;
+        if (cmCode.test(code)) count += insert.run(system, storageCode(code), target, date).changes;
       }
     }
   } else {
-    for (const { code, effective, predecessor } of pcsNewCodes(file)) {
-      if (!predecessor) continue;
-      count += insert.run(system, predecessor, code, formatDate(effective)).changes;
+    for (const { code, target, effective } of pcsDeletedCodes(file)) {
+      count += insert.run(system, code, target, effective).changes;
     }
   }
   if (!count) throw new Error(`No ${system} conversions in ${file}`);
@@ -128,15 +197,11 @@ function ingestRxHistory(db: Database, dir: string) {
 
 /** Optional layers are absent on pre-history builds. A present, incomplete source fails the build. */
 export function ingestCodeHistory(db: Database, dir: string, fy: string): void {
-  const cm = readdirSync(dir).filter(
-    (name) =>
-      name.toUpperCase().includes(`ICD-10-CM-CONVERSION-TABLE-FY${fy}`) && /\.csv$/i.test(name),
-  );
-  if (cm.length > 1) throw new Error(`Multiple FY${fy} ICD-10-CM conversion files`);
+  const cm = findCmConversionFile(dir, fy);
   const pcs = join(dir, 'icd10pcs_conversion_table.txt');
   const rx = join(dir, 'rxhistory');
   db.transaction(() => {
-    if (cm[0]) ingestConversions(db, join(dir, cm[0]), 'ICD10CM');
+    if (cm) ingestConversions(db, cm, 'ICD10CM');
     if (existsSync(pcs)) ingestConversions(db, pcs, 'ICD10PCS');
     if (existsSync(rx)) ingestRxHistory(db, rx);
   })();

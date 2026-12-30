@@ -789,17 +789,30 @@ describe('release provenance and current-code status', () => {
     });
   });
 
-  it.each([
-    ['S23.420A', 'ICD10CM'], // deleted FY2027
-    ['X2KB317', 'ICD10PCS'], // deleted FY2027
-  ] as const)('answers %s, absent from the %s release, as unknown_code', async (code, system) => {
+  it('answers S23.420A, absent from the ICD10CM release and conversion table, as unknown_code', async () => {
     const err = await caught(() =>
       checkCodeTool.handler(
-        checkCodeTool.input.parse({ code, system }),
+        checkCodeTool.input.parse({ code: 'S23.420A', system: 'ICD10CM' }),
         createMockContext({ errors: checkCodeTool.errors }),
       ),
     );
     expect(err.data?.reason).toBe('unknown_code');
+  });
+
+  it('answers X2KB317, retired in the ICD10PCS conversion table, as terminated with its FY2027 replacement (#117)', async () => {
+    const out = await checkCodeTool.handler(
+      checkCodeTool.input.parse({ code: 'X2KB317', system: 'ICD10PCS' }),
+      createMockContext({ errors: checkCodeTool.errors }),
+    );
+    expect(out).toMatchObject({
+      system: 'ICD10PCS',
+      code: 'X2KB317',
+      status: 'terminated',
+      billable: false,
+      lastValidDate: null,
+      replacedBy: ['031B3ZF'],
+      whyNot: expect.stringContaining('2026-10-01 by 031B3ZF'),
+    });
   });
 });
 
@@ -984,7 +997,7 @@ describe('billing-system output, pinned on both surfaces', () => {
     );
   });
 
-  it('search_codes and browse_hierarchy carry null dates on ICD-10-CM rows no update dates', async () => {
+  it('search_codes and browse_hierarchy carry conversion addedDate on FY2016+ ICD-10-CM rows and null on baseline rows', async () => {
     const search = await runToolContract(searchCodesTool, {
       query: 'type 2 diabetes mellitus without complications',
       system: 'ICD10CM',
@@ -1010,7 +1023,7 @@ describe('billing-system output, pinned on both surfaces', () => {
         billable: true,
         header: false,
         chapter: 'E',
-        addedDate: null,
+        addedDate: '2025-10-01',
         lastValidDate: null,
       },
     ]);
@@ -1019,7 +1032,7 @@ describe('billing-system output, pinned on both surfaces', () => {
         '## 2 matching code(s)',
         '',
         '- **E11.9** (ICD-10-CM; billable: yes, header: no · chapter E · addedDate: n/a, lastValidDate: n/a): Type 2 diabetes mellitus without complications',
-        '- **E11.A** (ICD-10-CM; billable: yes, header: no · chapter E · addedDate: n/a, lastValidDate: n/a): Type 2 diabetes mellitus without complications in remission',
+        '- **E11.A** (ICD-10-CM; billable: yes, header: no · chapter E · addedDate: 2025-10-01, lastValidDate: n/a): Type 2 diabetes mellitus without complications in remission',
       ].join('\n'),
     );
 
@@ -2743,5 +2756,306 @@ describe('the caller-value echo bound against the shipped index', () => {
     expect(decoded.found.map((f) => f.code)).toEqual(['E11.9']);
     expect(decoded.notFound.map((n) => n.code)).toEqual([`E${'.'.repeat(63)}…`]);
     expectBounded(decoded, dotted);
+  });
+});
+
+describe('rebuilt bundled-index regressions (#117, #118, #120, #121)', () => {
+  function flatText(res: Awaited<ReturnType<typeof runToolContract>>): string {
+    return readCommonMark(allText(res));
+  }
+
+  it('indexes all 3,421 CMS ICD-10-PCS Deleted rows including NoPCS and absent equivalents (#117)', async () => {
+    const [counts] = await bundledRows<{
+      total: number;
+      distinct_codes: number;
+      nopcs: number;
+    }>(
+      `SELECT COUNT(*) AS total, COUNT(DISTINCT code) AS distinct_codes,
+              SUM(CASE WHEN target = '' THEN 1 ELSE 0 END) AS nopcs
+       FROM icd_conversion WHERE system = 'ICD10PCS'`,
+    );
+    expect(counts).toEqual({ total: 3421, distinct_codes: 3252, nopcs: 252 });
+
+    const cases = [
+      ['X2KB317', '2026-10-01 by 031B3ZF.', ['031B3ZF']],
+      ['03700Z6', '2019-10-01 by 03700ZZ.', ['03700ZZ']],
+      ['0H0TX7Z', '2019-10-01 with no ICD-10-PCS equivalent', undefined],
+      ['30230Y0', '2021-10-01 by 30233Y0.', ['30233Y0']],
+      ['0RG60A1', '2017-10-01 by 0RG60AJ.', ['0RG60AJ']],
+      ['DDY0KZZ', '2022-10-01 by 0D550Z3, 0D553Z3, 0D554Z3.', ['0D550Z3', '0D553Z3', '0D554Z3']],
+      ['30250Y0', '2019-10-01 by 30230Y0 (absent from the bundled release).', ['30230Y0']],
+    ] as const;
+
+    for (const [code, snippet, replacedBy] of cases) {
+      const check = await runToolContract(checkCodeTool, { code });
+      const sc = check.structuredContent as {
+        status: string;
+        billable: boolean | null;
+        lastValidDate: string | null;
+        whyNot: string;
+        replacedBy?: string[];
+      };
+      expect(sc).toMatchObject({ status: 'terminated', billable: false, lastValidDate: null });
+      expect(sc.whyNot).toContain(snippet);
+      if (replacedBy) {
+        expect(sc.replacedBy).toEqual([...replacedBy]);
+      } else {
+        expect('replacedBy' in sc).toBe(false);
+        expect(flatText(check)).not.toContain('Replaced by:');
+      }
+      expect(flatText(check)).toContain(sc.whyNot);
+
+      const mixed = await runToolContract(getCodeTool, { codes: ['E11.9', code] });
+      const { notFound } = mixed.structuredContent as {
+        notFound: { reason: string; replacedBy?: string[] }[];
+      };
+      expect(notFound[0]?.reason).toBe(sc.whyNot);
+      expect(notFound[0]?.replacedBy).toEqual(replacedBy ? [...replacedBy] : undefined);
+      expect(flatText(mixed)).toContain(sc.whyNot);
+
+      const map = await runToolContract(mapCodesTool, { from: code, direction: 'parents' });
+      const { error } = map.structuredContent as {
+        error: { message: string; data: { reason: string; recovery: { hint: string } } };
+      };
+      expect(error.data.reason).toBe('no_mapping');
+      expect(error.message).toContain(sc.whyNot);
+      if (!replacedBy) {
+        expect(error.data.recovery.hint).toContain('medcode_search_codes');
+        expect(error.data.recovery.hint).toContain('ICD10PCS');
+      }
+      expect(flatText(map)).toContain(sc.whyNot);
+    }
+  });
+
+  it('carries full FY2016+ ICD-10 addedDate coverage and DB-driven missing-date notices (#118)', async () => {
+    const dateCounts = await bundledRows<{
+      system: string;
+      eff: number;
+      term: number;
+    }>(
+      `SELECT system,
+              SUM(CASE WHEN effective IS NOT NULL THEN 1 ELSE 0 END) AS eff,
+              SUM(CASE WHEN terminated IS NOT NULL THEN 1 ELSE 0 END) AS term
+       FROM codes GROUP BY system ORDER BY system`,
+    );
+    expect(dateCounts).toEqual([
+      { system: 'HCPCS', eff: 9318, term: 1383 },
+      { system: 'ICD10CM', eff: 6074, term: 0 },
+      { system: 'ICD10PCS', eff: 8581, term: 0 },
+      { system: 'RXNORM', eff: 0, term: 0 },
+    ]);
+
+    const cm = await runToolContract(searchCodesTool, {
+      addedSince: '2026-10-01',
+      system: 'ICD10CM',
+      limit: 200,
+    });
+    const cmData = cm.structuredContent as {
+      codes: { code: string; addedDate: string | null }[];
+      truncated: boolean;
+      notice?: string;
+    };
+    expect(cmData.codes).toHaveLength(192);
+    expect(cmData.truncated).toBe(false);
+    expect(cmData.notice).toBeUndefined();
+    expect(cmData.codes.filter((c) => c.addedDate === '2026-10-01')).toHaveLength(190);
+    expect(cmData.codes.filter((c) => c.addedDate === '2027-04-01').map((c) => c.code)).toEqual([
+      'L30.81',
+      'L30.89',
+    ]);
+
+    const pcs = await runToolContract(searchCodesTool, {
+      addedSince: '2026-10-01',
+      system: 'ICD10PCS',
+      limit: 200,
+    });
+    const pcsData = pcs.structuredContent as {
+      codes: { code: string; addedDate: string | null }[];
+      truncated: boolean;
+      notice?: string;
+    };
+    expect(pcsData.codes).toHaveLength(196);
+    expect(pcsData.truncated).toBe(false);
+    expect(pcsData.notice).toBeUndefined();
+    expect(pcsData.codes.filter((c) => c.addedDate === '2026-10-01')).toHaveLength(103);
+    expect(pcsData.codes.filter((c) => c.addedDate === '2027-04-01')).toHaveLength(93);
+
+    // Dated CM headers keep valid_header and billable: false; L30.8 keeps addedDate: null.
+    for (const headerCode of ['E78.01', 'F50.81']) {
+      const checked = await runToolContract(checkCodeTool, { code: headerCode });
+      expect(checked.structuredContent).toMatchObject({
+        system: 'ICD10CM',
+        code: headerCode,
+        status: 'valid_header',
+        billable: false,
+      });
+    }
+    const decoded = await getCodePage({ codes: ['E78.01', 'F50.81', 'L30.8'] });
+    expect(decoded.found).toMatchObject([
+      { code: 'E78.01', billable: false, header: true, addedDate: '2016-10-01' },
+      { code: 'F50.81', billable: false, header: true, addedDate: '2016-10-01' },
+      { code: 'L30.8', addedDate: null },
+    ]);
+
+    const noticeCases = [
+      [
+        { endedSince: '2026-10-01', system: 'ICD10CM' },
+        0,
+        'ICD-10-CM codes do not carry termination dates (lastValidDate) in this index, so endedSince excludes every ICD10CM code. Drop endedSince to search ICD10CM.',
+      ],
+      [
+        { addedSince: '2026-10-01', system: 'RXNORM' },
+        0,
+        'RxNorm concepts do not carry addition dates (addedDate) in this index, so addedSince excludes every RXNORM concept. Drop addedSince to search RXNORM.',
+      ],
+      [
+        { addedSince: '2026-10-01', system: 'RXNORM', billableOnly: true },
+        0,
+        'RxNorm has no billing concept and does not carry addition dates (addedDate) in this index, so billableOnly and addedSince exclude every RXNORM concept. Drop billableOnly and addedSince to search RXNORM.',
+      ],
+      [
+        { endedSince: '2026-10-01', limit: 5 },
+        5,
+        'ICD-10-CM, ICD-10-PCS and RxNorm do not carry termination dates (lastValidDate) in this index and are excluded by endedSince.',
+      ],
+      [
+        { addedSince: '2026-10-01', limit: 5 },
+        5,
+        'RxNorm does not carry addition dates (addedDate) in this index and is excluded by addedSince.',
+      ],
+      [
+        { addedSince: '2026-10-01', endedSince: '2026-10-01', limit: 5 },
+        3,
+        'ICD-10-CM and ICD-10-PCS do not carry termination dates (lastValidDate) in this index and are excluded by endedSince; RxNorm carries neither addition dates (addedDate) nor termination dates and is excluded by addedSince and endedSince.',
+      ],
+      [
+        { query: 'metformin', addedSince: '2026-10-01' },
+        0,
+        'No codes matched "metformin". Broaden the terms, drop the filters, or try clinical synonyms. RxNorm does not carry addition dates (addedDate) in this index and is excluded by addedSince.',
+      ],
+    ] as const;
+
+    for (const [args, expectedCount, expectedNotice] of noticeCases) {
+      const res = await runToolContract(searchCodesTool, args as never);
+      const sc = res.structuredContent as { codes: unknown[]; notice?: string };
+      expect(sc.codes).toHaveLength(expectedCount);
+      expect(sc.notice).toBe(expectedNotice);
+      expect(flatText(res)).toContain(expectedNotice);
+    }
+  });
+
+  it('routes two-digit CPT modifiers and explicit-system numeric misses cleanly on the real DB (#120)', async () => {
+    for (const args of [{ code: '59', system: 'HCPCS' }, { code: '25' }] as const) {
+      const res = await runToolContract(checkCodeTool, args as never);
+      const { error } = res.structuredContent as { error: { message: string } };
+      expect(error.message).toMatch(/CPT modifier/i);
+      expect(error.message).toMatch(/HCPCS Level II modifiers.*letter/i);
+      expect(error.message).not.toMatch(/RXCUI|RxNorm/);
+      expect(flatText(res)).toContain(error.message);
+    }
+
+    const cmMiss = await runToolContract(checkCodeTool, { code: '4280', system: 'ICD10CM' });
+    const cmErr = (cmMiss.structuredContent as { error: { message: string } }).error.message;
+    expect(cmErr).not.toMatch(/current RxNorm|RXCUI|CPT/);
+    expect(flatText(cmMiss)).toContain(cmErr);
+
+    const rxMiss = await runToolContract(checkCodeTool, { code: '25', system: 'RXNORM' });
+    const rxErr = (rxMiss.structuredContent as { error: { message: string } }).error.message;
+    expect(rxErr).toContain('current RxNorm');
+    expect(rxErr).not.toContain('CPT');
+    expect(flatText(rxMiss)).toContain(rxErr);
+  });
+
+  it('returns H54 WHO notes and visual impairment table rows while preserving H54.8, R40.2, and U09.9 (#121)', async () => {
+    const res = await runToolContract(getCodeTool, {
+      codes: ['H54', 'H54.0X33', 'H54.7', 'H54.8', 'R40.2', 'U09.9'],
+      includeNotes: true,
+    });
+    const { found } = res.structuredContent as {
+      found: { code: string; notes?: { from: string; text: string; type: string }[] }[];
+    };
+    const expectedH54Tail = [
+      {
+        type: 'note',
+        from: 'H54',
+        text: 'The table below gives a classification of severity of visual impairment recommended by a WHO Study Group on the Prevention of Blindness, Geneva, 6-10 November 1972.',
+      },
+      {
+        type: 'note',
+        from: 'H54',
+        text: "The term 'low vision' in category H54 comprises categories 1 and 2 of the table, the term 'blindness' categories 3, 4 and 5, and the term 'unqualified visual loss' category 9.",
+      },
+      {
+        type: 'note',
+        from: 'H54',
+        text: 'If the extent of the visual field is taken into account, patients with a field no greater than 10 but greater than 5 around central fixation should be placed in category 3 and patients with a field no greater than 5 around central fixation should be placed in category 4, even if the central acuity is not impaired.',
+      },
+      {
+        type: 'note',
+        from: 'H54',
+        text: 'Category of visual impairment — Visual acuity with best possible correction (Maximum less than: / Minimum equal to or better than:)',
+      },
+      {
+        type: 'note',
+        from: 'H54',
+        text: 'Category 1: 6/18 to 6/60; 3/10(0.3) to 1/10(0.1); 20/70 to 20/200',
+      },
+      {
+        type: 'note',
+        from: 'H54',
+        text: 'Category 2: 6/60 to 3/60; 1/10(0.1) to 1/20(0.05); 20/200 to 20/400',
+      },
+      {
+        type: 'note',
+        from: 'H54',
+        text: 'Category 3: 3/60 to 1/60(finger counting at one meter); 1/20(0.05) to 1/50(0.02); 20/400 to 5/300(20/1200)',
+      },
+      {
+        type: 'note',
+        from: 'H54',
+        text: 'Category 4: 1/60(finger counting at one meter) to Light perception; 1/50(0.02); 5/300',
+      },
+      {
+        type: 'note',
+        from: 'H54',
+        text: 'Category 5: No light perception',
+      },
+      {
+        type: 'note',
+        from: 'H54',
+        text: 'Category 9: Undetermined or unspecified',
+      },
+    ];
+
+    for (const idx of [0, 1, 2, 3]) {
+      expect(found[idx]?.notes?.slice(-expectedH54Tail.length)).toEqual(expectedH54Tail);
+    }
+    expect(found[3]?.notes).toContainEqual({
+      type: 'inclusionTerm',
+      from: 'H54.8',
+      text: 'Blindness NOS according to USA definition',
+    });
+    expect(found[3]?.notes).toContainEqual({
+      type: 'excludes1',
+      from: 'H54.8',
+      text: 'legal blindness with specification of impairment level (H54.0-H54.7)',
+    });
+    expect(found[4]?.notes).toContainEqual(
+      expect.objectContaining({
+        type: 'note',
+        from: 'R40.2',
+        text: expect.stringContaining('One code from each subcategory'),
+      }),
+    );
+    expect(found[5]?.notes).toContainEqual({
+      type: 'note',
+      from: 'U09.9',
+      text: 'This code enables establishment of a link with COVID-19.',
+    });
+
+    const rendered = flatText(res);
+    for (const entry of expectedH54Tail) {
+      expect(rendered).toContain(`note (from H54): ${entry.text}`);
+    }
   });
 });

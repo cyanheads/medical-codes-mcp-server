@@ -21,17 +21,19 @@ import { ensureFixtureWithEmptyClassLayer } from '../helpers/index-fixture.ts';
 const dir = mkdtempSync(join(tmpdir(), 'medcode-history-'));
 const db = join(dir, 'sample.db');
 const cache = join(dir, 'rxhistory');
-const build = () =>
+const build = (targetDb = db, targetDir = dir) =>
   execFileSync(
     'bun',
     [
       '-e',
       `import {Database} from 'bun:sqlite';import {ingestCodeHistory} from './scripts/ingest/code-history.ts';ingestCodeHistory(new Database(process.argv[1]),process.argv[2],'2027');`,
-      db,
-      dir,
+      targetDb,
+      targetDir,
     ],
-    { stdio: 'pipe' },
+    { encoding: 'utf8', stdio: 'pipe' },
   );
+const rendered = (res: Awaited<ReturnType<typeof runToolContract>>) =>
+  readCommonMark(res.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n'));
 const concept = (rxcui: string, name: string) => ({ rxcui, name, tty: 'MIN' });
 const target = (remappedRxCui: string, remappedActive: string) => ({
   remappedRxCui,
@@ -61,8 +63,15 @@ beforeAll(async () => {
     [
       'Current code(s) assignment\tCode title\tEffective year\tPrevious code(s) assignment\tPredecessor code title\tChange type\tComment\tEffective month/day [MM.DD]',
       '30230C0\tA\t2020\t30230Y0\tB\tNew\t10.01',
+      'DDY09ZZ\tA\t2022\tDDY0KZZ\tB\tNew\t10.01',
       '30230C1\tA\t2020\t30230Y0\tB\tRevised\t\t10.01',
-      '30230C2\tA\t2020\t30230Y0\tB\tDeleted\t\t10.01',
+      '0DTJ4ZZ\tA\t2026\tX2KB317\tB\tDeleted\tdeleted code\t10.01',
+      '30233Y0\tA\t2021\t30230Y0\tB\tDeleted\tdeleted code\t10.01',
+      '30230Y0\tA\t2019\t30250Y0\tB\tDeleted\tdeleted code\t10.01',
+      'NoPCS\tNoPCS\t2019\t0H0TX7Z\tB\tDeleted\tdeleted code\t10.01',
+      '0D550Z3\tA\t2022\tDDY0KZZ\tB\tDeleted\tdeleted code\t10.01',
+      '0D553Z3\tA\t2022\tDDY0KZZ\tB\tDeleted\tdeleted code\t10.01',
+      '0D554Z3\tA\t2022\tDDY0KZZ\tB\tDeleted\tdeleted code\t10.01',
     ].join('\n'),
   );
   for (const [status, rows] of Object.entries({
@@ -114,7 +123,11 @@ it.each([
   ['H81.49', '2016-10-01', ['H81.4']],
   ['V47.1XXA', '2023-04-01', ['V47.0XXA']],
   ['V47.2XXA', '2023-04-01', ['V47.0XXA']],
-  ['30230Y0', 'absent', ['30230C0']],
+  ['X2KB317', '2026-10-01 by 0DTJ4ZZ.', ['0DTJ4ZZ']],
+  ['30230Y0', '2021-10-01 by 30233Y0 (absent', ['30233Y0']],
+  ['30250Y0', '2019-10-01 by 30230Y0 (absent', ['30230Y0']],
+  ['0H0TX7Z', '2019-10-01 with no ICD-10-PCS equivalent', undefined],
+  ['DDY0KZZ', '2022-10-01 by 0D550Z3', ['0D550Z3', '0D553Z3', '0D554Z3']],
   ['1991306', 'Obsolete', undefined],
   ['1086019', 'NotCurrent', undefined],
   [source, '1048306 (Obsolete)', ['1048306', '1432023']],
@@ -149,9 +162,7 @@ it.each([
     });
   }
   for (const response of [result, mixed, get, map]) {
-    const text = readCommonMark(
-      response.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n'),
-    );
+    const text = rendered(response);
     expect(text).toContain(check.whyNot);
     for (const id of replacedBy ?? []) expect(text).toContain(id);
   }
@@ -197,4 +208,107 @@ it('honors explicit system and current membership', async () => {
   }
   const result = await runToolContract(checkCodeTool, { code: source, system: 'ICD10CM' });
   expect(result.structuredContent).toMatchObject({ error: { data: { reason: 'unknown_code' } } });
+});
+
+it('extracts start dates from PCS New rows via pcsNewCodes', () => {
+  const out = execFileSync(
+    'bun',
+    [
+      '-e',
+      `import {pcsNewCodes} from './scripts/ingest/code-history.ts';console.log(JSON.stringify(pcsNewCodes(process.argv[1])));`,
+      join(dir, 'icd10pcs_conversion_table.txt'),
+    ],
+    { encoding: 'utf8' },
+  );
+  expect(JSON.parse(out)).toEqual([
+    { code: '30230C0', effective: '20201001', predecessor: '30230Y0' },
+    { code: 'DDY09ZZ', effective: '20221001', predecessor: 'DDY0KZZ' },
+  ]);
+});
+
+it('omits replacedBy and points recovery at medcode_search_codes for NoPCS deletions', async () => {
+  const check = await runToolContract(checkCodeTool, { code: '0H0TX7Z' });
+  expect(check.structuredContent).toMatchObject({
+    system: 'ICD10PCS',
+    code: '0H0TX7Z',
+    status: 'terminated',
+    billable: false,
+    lastValidDate: null,
+  });
+  expect('replacedBy' in (check.structuredContent as Record<string, unknown>)).toBe(false);
+  expect(rendered(check)).not.toContain('Replaced by:');
+
+  const mixed = await runToolContract(getCodeTool, { codes: ['E11.9', '0H0TX7Z'] });
+  const { notFound } = mixed.structuredContent as { notFound: Record<string, unknown>[] };
+  expect('replacedBy' in (notFound[0] ?? {})).toBe(false);
+  expect(rendered(mixed)).not.toContain('Replaced by:');
+
+  const allMiss = await runToolContract(getCodeTool, { codes: ['0H0TX7Z'] });
+  const mapParents = await runToolContract(mapCodesTool, {
+    from: '0H0TX7Z',
+    direction: 'parents',
+  });
+  const mapChildren = await runToolContract(mapCodesTool, {
+    from: '0H0TX7Z',
+    direction: 'children',
+  });
+  for (const res of [allMiss, mapParents, mapChildren]) {
+    const { error } = res.structuredContent as {
+      error: { message: string; data: { recovery: { hint: string } } };
+    };
+    expect(error.message).toContain('no ICD-10-PCS equivalent');
+    expect(error.message).not.toContain('`');
+    expect(error.data.recovery.hint).toContain('medcode_search_codes');
+    expect(error.data.recovery.hint).toContain('ICD10PCS');
+    expect(error.data.recovery.hint).not.toContain('`');
+    const text = rendered(res);
+    expect(text).toContain(error.message);
+    expect(text).toContain(error.data.recovery.hint);
+  }
+});
+
+it.each([
+  [
+    'unknown Change type',
+    '0DTJ4ZZ\tA\t2026\tX2KB317\tB\tMoved\tcomment\t10.01',
+    /Invalid PCS conversion/,
+  ],
+  [
+    'missing comment column on Deleted row',
+    '0DTJ4ZZ\tA\t2026\tX2KB317\tB\tDeleted\t10.01',
+    /Invalid PCS conversion/,
+  ],
+  [
+    'invalid target on Deleted row',
+    'BAD\tA\t2026\tX2KB317\tB\tDeleted\tcomment\t10.01',
+    /Invalid PCS conversion/,
+  ],
+  [
+    'invalid deleted code on Deleted row',
+    '0DTJ4ZZ\tA\t2026\tBAD\tB\tDeleted\tcomment\t10.01',
+    /Invalid PCS conversion/,
+  ],
+  [
+    'invalid date on Deleted row',
+    '0DTJ4ZZ\tA\t2026\tX2KB317\tB\tDeleted\tcomment\t13.45',
+    /Invalid|date/i,
+  ],
+])('rejects malformed PCS conversion row (%s)', (_label, badRow, pattern) => {
+  const badDir = mkdtempSync(join(tmpdir(), 'medcode-history-bad-'));
+  const badDb = join(badDir, 'bad.db');
+  try {
+    copyFileSync(ensureFixtureWithEmptyClassLayer(), badDb);
+    writeFileSync(
+      join(badDir, 'icd10pcs_conversion_table.txt'),
+      [
+        'Current code(s) assignment\tCode title\tEffective year\tPrevious code(s) assignment\tPredecessor code title\tChange type\tComment\tEffective month/day [MM.DD]',
+        '30230C0\tA\t2020\t30230Y0\tB\tNew\t10.01',
+        '0DTJ4ZZ\tA\t2026\t03700Z6\tB\tDeleted\tdeleted code\t10.01',
+        badRow,
+      ].join('\n'),
+    );
+    expect(() => build(badDb, badDir)).toThrow(pattern);
+  } finally {
+    rmSync(badDir, { recursive: true, force: true });
+  }
 });
