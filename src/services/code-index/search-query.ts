@@ -483,13 +483,19 @@ function straighten(value: string): string {
 }
 
 /**
- * Strip trailing periods and leading non-decimal periods in a single linear pass so
- * sentence-ending dots (`500mg.`, `covid19.`) do not block variants while decimals
- * (`.5`, `.5mg`, `2.5`) and internal dots (`e11.9`, `u.s`) stay intact.
+ * Strip trailing periods and apostrophes and leading non-decimal periods in a single
+ * linear pass so sentence-ending dots (`500mg.`, `covid19.`) and plural possessives
+ * (`farmers'`, `farmers'.`, `farmers.'`, `workers'`) do not block variants while
+ * decimals (`.5`, `.5mg`, `2.5`), internal dots (`e11.9`, `u.s`), leading apostrophes
+ * (`'n`), and internal apostrophes (`alzheimer's`) stay intact.
  */
-function trimDots(token: string): string {
+function trimEdges(token: string): string {
   let end = token.length;
-  while (end > 0 && token.charCodeAt(end - 1) === 46) end--;
+  while (end > 0) {
+    const code = token.charCodeAt(end - 1);
+    if (code !== 46 && code !== 39) break;
+    end--;
+  }
   let start = 0;
   while (start < end && token.charCodeAt(start) === 46) start++;
   if (start > 0 && start < end) {
@@ -518,7 +524,7 @@ export function tokenizeQuery(text: string): string[] {
   const tokens = new Set(
     straighten(text.toLowerCase())
       .split(/(?<!\d),|,(?!\d)|[^\p{L}\p{M}\p{N}'%,.]+/u)
-      .map(trimDots)
+      .map(trimEdges)
       .filter((t) => /[\p{L}\p{N}]/u.test(t)),
   );
   if (tokens.size > 1) tokens.delete('the');

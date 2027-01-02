@@ -100,9 +100,11 @@ function boundedGlob(
 
 /**
  * unicode61 splits decimals, thousands separators, and punctuation. Recheck expanded
- * strengths and numbered variants in all tiers so "5 mg" cannot come from "2.5 MG" or
- * "15 MG" and "e 11" cannot come from "code 11", "E, 11", or "I-1079". Bare eponym
- * stems match whole words only. The joined spelling keeps its literal substring match.
+ * strengths and numbered variants (hyphen, space, and dot) in all tiers so "5 mg"
+ * cannot come from "2.5 MG" or "15 MG" and "e 11" cannot come from "code 11", "E, 11",
+ * or "I-1079". Bare eponym stems match whole words only; possessive `'s` forms keep
+ * plain `LIKE` so compound occupational titles (`Coalworker's`) resolve. The joined
+ * spelling keeps its literal substring match.
  */
 function substringClause(tokens: string[], source: 'titles' | 'terms'): Clause {
   const params: string[] = [];
@@ -130,14 +132,22 @@ function substringClause(tokens: string[], source: 'titles' | 'terms'): Clause {
         return `(${like} OR (' ' || lower(${column})) GLOB ?)`;
       }
       const alternatives = [like];
-      const forms =
-        alt.kind === 'numbered'
-          ? [alt.text, alt.text.replaceAll('-', ' ')]
-          : alt.kind === 'possessive' && alt.bare
-            ? [alt.text, alt.bare]
-            : [alt.text];
-      const rightBound = alt.kind === 'numbered' ? '[^0-9]' : '[^a-z0-9]';
-      for (const form of forms) {
+      let globForms: string[];
+      let rightBound = '[^a-z0-9]';
+      if (alt.kind === 'possessive') {
+        const possessive = likeSubstring(alt.text);
+        if (possessive) {
+          params.push(possessive);
+          alternatives.push(like);
+        }
+        globForms = alt.bare ? [alt.bare] : [];
+      } else if (alt.kind === 'numbered') {
+        globForms = [alt.text, alt.text.replaceAll('-', ' '), alt.text.replaceAll('-', '.')];
+        rightBound = '[^0-9]';
+      } else {
+        globForms = [alt.text];
+      }
+      for (const form of globForms) {
         const clause = boundedGlob(
           column,
           form,

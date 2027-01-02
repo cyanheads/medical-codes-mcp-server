@@ -430,6 +430,14 @@ describe('searchFts on a query that repeats a token', () => {
     ],
     ['one long line ending in a break', (n: number) => `${'§1 x'.repeat(n / 4)}\ny`],
     ['breaks throughout', (n: number) => `${'  \r\n'.repeat(n / 4)}y`],
+    [
+      'repeated trailing apostrophes and dots',
+      (n: number) => `a${".'".repeat(Math.ceil((n - 1) / 2))}`,
+    ],
+    [
+      'leading dots and trailing apostrophes',
+      (n: number) => `${'.'.repeat(Math.floor(n / 2))}5${"'".repeat(Math.ceil(n / 2))}`,
+    ],
   ] as const)(
     'timing: searchFts stays linear in the query length on %s',
     { timeout: 0 },
