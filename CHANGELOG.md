@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.2](changelog/0.7.x/0.7.2.md) — 2027-01-01
+
+Restores compound-possessive, plural-possessive, and dotted numbered search matching, adds pasted-code and NDC decode notices on non-empty first pages, aligns ICD-10 addedDate text to FY2017+, and folds system display labels across all five system-taking tools.
+
 ## [0.7.1](changelog/0.7.x/0.7.1.md) — 2026-12-29
 
 Bare-eponym search matching, boundary-guarded numbered variants, and a rebuilt FY2027 index carrying CMS ICD-10-PCS Deleted rows, FY2017+ ICD-10 start dates, and the H54 WHO visual impairment table.
