@@ -18,7 +18,7 @@ The build script never downloads source files. Prepare one directory:
    | `october/` with both October order files | The same page | The start date of each code the April files add |
    | `icd10cm_tabular_<FY>.xml` | April code tables on the same page | Chapters, blocks, tabular notes and inclusion terms |
    | `icd10pcs_tables_<FY>.xml` | April PCS code tables on the same page | Section and second-axis labels |
-   | `…ICD-10-CM-CONVERSION-TABLE-FY<FY>….csv`, `icd10pcs_conversion_table.txt` | Conversion tables on the same page | Replacements of retired codes (CM rows and PCS `Deleted` rows) and FY2016+ start dates of current CM and PCS codes |
+   | `…ICD-10-CM-CONVERSION-TABLE-FY<FY>….csv`, `icd10pcs_conversion_table.txt` | Conversion tables on the same page | Replacements of retired codes (CM rows and PCS `Deleted` rows) and FY2017+ start dates of current CM and PCS codes |
    | `HCPC<year>_<quarter>_ANWEB….txt` | [CMS HCPCS quarterly update](https://www.cms.gov/medicare/coding-billing/healthcare-common-procedure-system) | Level II codes and modifiers. The name sets the release label and dates. |
    | `…<month> <year>… NDC-HCPCS Crosswalk….csv` | [CMS ASP pricing files](https://www.cms.gov/medicare/payment/part-b-drugs/asp-pricing-files) | Package links and billing units. The names set the quarter, so keep one quarter only. |
 

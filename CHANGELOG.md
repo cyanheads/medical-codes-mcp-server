@@ -4,7 +4,7 @@ All notable changes to this project. Each entry links to its full per-version fi
 
 ## [0.7.1](changelog/0.7.x/0.7.1.md) — 2026-12-29
 
-Bare-eponym search matching, boundary-guarded numbered variants, and a rebuilt FY2027 index carrying CMS ICD-10-PCS Deleted rows, FY2016+ ICD-10 start dates, and the H54 WHO visual impairment table.
+Bare-eponym search matching, boundary-guarded numbered variants, and a rebuilt FY2027 index carrying CMS ICD-10-PCS Deleted rows, FY2017+ ICD-10 start dates, and the H54 WHO visual impairment table.
 
 ## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-29 · ⚠️ Breaking · 🛡️ Security
 
