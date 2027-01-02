@@ -4,7 +4,7 @@ description: Use medcode_* to decode US claims, check release and code dates, re
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.5"
+  version: "1.6"
 ---
 
 ## Scope
@@ -43,9 +43,9 @@ Check scope before looking for an equivalent.
 
 ### Wording a search
 
-- Start `medcode_search_codes` with two or three words. All terms must match, except “the” beside other words. Try “diabetes kidney” for `E11.2`. Most punctuation separates terms, and trailing periods are stripped while decimals stay intact. `OR` is a word and `-neuropathy` still requires neuropathy. Joined forms such as `500mg`, `covid19`, `parkinsons` and bare eponyms such as `hodgkins` or `downs` work.
+- Start `medcode_search_codes` with two or three words. All terms must match, except “the” beside other words. Try “diabetes kidney” for `E11.2`. Most punctuation separates terms, and trailing periods and apostrophes are stripped while decimals stay intact. `OR` is a word and `-neuropathy` still requires neuropathy. Joined forms such as `500mg`, `covid19`, `jn1`, `parkinsons`, `farmers'` and bare eponyms such as `hodgkins` or `downs` work.
 - Read the full title. “type 2 diabetes mellitus” can find `E10.A2`, a type 1 diagnosis with stage 2 in its title. CM inclusion matches follow title matches. Compare `matchedTerm` and title for “kidney stone” — both `N20.0` and a personal history (`Z87.442`) can match. No general synonym expansion applies.
-- If nothing matches, read `notice` before broadening. Decode a recognized identifier with `medcode_get_code`. For a bad `chapter` filter use a returned value. In CM this is the code’s first letter, in PCS the section character, in HCPCS a letter or `MODIFIER`, and in RxNorm the term type. Drop `billableOnly` for RxNorm, or drop date filters on systems a notice reports without those dates.
+- Read `notice` before broadening or retrying. When a pasted code or mapped NDC is absent from the returned rows on an empty page or the first non-empty page in matching scope, `notice` points to `medcode_get_code`. For a bad `chapter` filter use a returned value. In CM this is the code’s first letter, in PCS the section character, in HCPCS a letter or `MODIFIER`, and in RxNorm the term type. Drop `billableOnly` for RxNorm, or drop date filters on systems a notice reports without those dates.
 - Brand names match RxNorm only. HCPCS drug descriptors use the generic name and billing unit. For a brand's HCPCS code, take its ingredient from `rxcui_to_ingredients` (Keytruda `1657751` → pembrolizumab) and search HCPCS for that.
 - For PCS, use operation and approach terms. “resection appendix percutaneous endoscopic” finds `0DTJ4ZZ`.
 
@@ -55,7 +55,7 @@ Check scope before looking for an equivalent.
 2. For CM, `includeNotes` adds exclusions, sequencing instructions, seventh-character guidance and other tabular text. Read `from` and keep lead lines with their items. `E11.65` inherits instructions from `E11`. Only the requested code contributes `inclusionTerm` entries. A notice about unavailable notes means the index lacks that data.
 3. For one level use `medcode_map_codes` with `children`. When `childrenTruncated` is true on decode, start that walk at the original code. For every currently billable code underneath, page `billable_descendants`. A text search can include other families.
 4. For incomplete prefixes, use the ancestor and system in the error. `S82.66X` suggests children of `S82.66`, including `S82.66XA`. Real intermediate codes can remain (`T36.0X` → `T36.0X1` → `T36.0X1A`). Never supply missing letters or digits by guesswork.
-5. To review additions or scheduled ends, search with `addedSince` or `endedSince` alone. Both bounds are inclusive and exclude unknown dates. `addedDate` covers HCPCS and FY2016+ ICD-10 conversion-table additions and midyear updates (pre-FY2016 ICD-10 baseline codes and RxNorm carry none); `lastValidDate` is HCPCS-only. Check `notice` for excluded systems. `endedSince` includes future ends. HCPCS procedures remain valid through `lastValidDate`. Check `addedDate` before assuming they have started.
+5. To review additions or scheduled ends, search with `addedSince` or `endedSince` alone. Both bounds are inclusive and exclude unknown dates. `addedDate` covers HCPCS and FY2017+ (October 1, 2016 onward) ICD-10 conversion-table additions and midyear updates (FY2016 baseline codes and RxNorm carry none); `lastValidDate` is HCPCS-only. Check `notice` for excluded systems. `endedSince` includes future ends. HCPCS procedures remain valid through `lastValidDate`. Check `addedDate` before assuming they have started.
 
 ### Following retirement links
 

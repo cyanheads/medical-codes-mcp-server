@@ -6,19 +6,16 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import {
   getCodeIndexService,
+  type SearchHit,
   type SystemDateCoverage,
 } from '@/services/code-index/code-index-service.js';
 import { ECHO_MAX_CHARS, echoValue, isOverlong, quoteValue } from '@/services/code-index/echo.js';
+import { storageCode } from '@/services/code-index/schema.js';
 import { MAX_QUERY_TERMS, tokenizeQuery } from '@/services/code-index/search-query.js';
-import {
-  SYSTEM_IDS,
-  SYSTEM_LABELS,
-  SYSTEM_TRAITS,
-  type SystemId,
-} from '@/services/code-index/types.js';
+import { SYSTEM_LABELS, SYSTEM_TRAITS, type SystemId } from '@/services/code-index/types.js';
 import { encodeNextCursor, resolvePage } from './_pagination.js';
 import { literal, renderCodeLine, renderHcpcsDates } from './_render.js';
-import { hcpcsCodeDates, nonBlankString } from './_schema.js';
+import { hcpcsCodeDates, nonBlankString, systemSchema } from './_schema.js';
 
 const SOURCE_URL =
   'https://github.com/cyanheads/medical-codes-mcp-server/blob/main/src/mcp-server/tools/definitions/search-codes.tool.ts';
@@ -168,15 +165,35 @@ function crossSystemDateNotice(
   return { partialExcluded: `${clauses.join('; ')}.` };
 }
 
-/** Decode only whole inputs the same index actually holds. */
-function codeHint(query: string) {
+/**
+ * Decode only whole inputs the same index actually holds. On a non-empty first
+ * page, suppress the pointer when the pasted code (or mapped NDC's product) is
+ * already among the returned rows or belongs only outside an explicit `system`
+ * filter; empty pages still point across systems.
+ */
+function codeHint(query: string, codes: readonly SearchHit[] = [], system?: SystemId) {
   if (!query || isOverlong(query)) return;
   const svc = getCodeIndexService();
-  if (svc.getByNdc(query).kind === 'found')
+  const ndc = svc.getByNdc(query);
+  if (ndc.kind === 'found') {
+    if (system && !ndc.rows.some((target) => target.system === system)) return;
+    if (
+      ndc.rows.some((target) =>
+        codes.some((row) => row.system === target.system && storageCode(row.code) === target.code),
+      )
+    ) {
+      return;
+    }
     return `${quoteValue(query)} is a mapped NDC. Use medcode_get_code and omit system to decode it.`;
+  }
   const result = svc.getByCode(query);
   if (result.kind === 'not_found') return;
+  const canonical = storageCode(query);
   const systems = result.kind === 'found' ? [result.row.system, ...result.alsoIn] : result.systems;
+  if (system && !systems.includes(system)) return;
+  if (codes.some((row) => systems.includes(row.system) && storageCode(row.code) === canonical)) {
+    return;
+  }
   const scope = result.kind === 'ambiguous' ? ' Pass one of them as system.' : '';
   return `${quoteValue(query)} is a code in ${systems.join(' and ')}. Use medcode_get_code to decode it.${scope}`;
 }
@@ -193,16 +210,15 @@ export const searchCodesTool = tool('medcode_search_codes', {
       query: nonBlankString('query')
         .optional()
         .describe(
-          `Clinical description, e.g. "type 2 diabetes with neuropathy". Required unless a date bound is supplied. Must not be blank or whitespace-only. Punctuation separates words, stripping trailing periods while keeping decimals. All terms must match, ignoring "the" beside other terms and accepting forms like 500mg, covid19, parkinsons and hodgkins. Only the first ${MAX_TERMS} distinct terms apply, counting each word in a term like 2.5, with a notice for the rest.`,
+          `Clinical description, e.g. "type 2 diabetes with neuropathy". Required unless a date bound is supplied. Must not be blank or whitespace-only. Punctuation separates words, stripping trailing periods and apostrophes while keeping decimals. All terms must match, ignoring "the" beside other terms and accepting forms like 500mg, covid19, jn1, parkinsons, farmers' and hodgkins. Only the first ${MAX_TERMS} distinct terms apply, counting each word in a term like 2.5, with a notice for the rest.`,
         ),
       addedSince: dateBound.describe(
-        'Include codes with a known addedDate on or after this YYYY-MM-DD date (HCPCS and FY2016+ ICD-10 conversion-table additions and midyear updates; pre-FY2016 ICD-10 baseline codes are null, and RxNorm carries no addition dates). Blank means omitted.',
+        'Include codes with a known addedDate on or after this YYYY-MM-DD date: HCPCS and FY2017+ (October 1, 2016 onward) ICD-10 conversion-table additions and midyear updates; FY2016 baseline codes are null, and RxNorm carries no addition dates. Blank means omitted.',
       ),
       endedSince: dateBound.describe(
         'Include codes with a known lastValidDate on or after this YYYY-MM-DD date, including future dates (HCPCS only; ICD-10 and RxNorm carry no termination dates here). Blank means omitted.',
       ),
-      system: z
-        .enum(SYSTEM_IDS)
+      system: systemSchema
         .optional()
         .describe('Restrict results to one system. Omit to search all bundled systems.'),
       billableOnly: z
@@ -317,7 +333,7 @@ export const searchCodesTool = tool('medcode_search_codes', {
       .string()
       .optional()
       .describe(
-        `Guidance on an empty page, including invalid chapter filters, code or NDC queries, RxNorm billing filters, missing date fields and exhausted cursors. Also discloses bundled systems excluded by date filters, expired releases and terms past the ${MAX_TERMS}-term limit.`,
+        `Guidance on an empty page (invalid chapter filters, pasted codes or NDCs, RxNorm billing filters, missing date fields and exhausted cursors), pasted-code or NDC pointers on the first non-empty page when the pasted code is in the requested scope and not among the returned rows, and disclosures for bundled systems excluded by date filters, expired releases and terms past the ${MAX_TERMS}-term limit.`,
       ),
   },
 
@@ -434,9 +450,11 @@ export const searchCodesTool = tool('medcode_search_codes', {
       });
       return { codes };
     }
-    if (clamped || dateNotice?.partialExcluded || expiry) {
-      ctx.enrich.notice([clamped, dateNotice?.partialExcluded, expiry].filter(Boolean).join(' '));
-    }
+    const codeNotice = page.offset === 0 ? codeHint(query, codes, input.system) : undefined;
+    const notice = [clamped, codeNotice, dateNotice?.partialExcluded, expiry]
+      .filter(Boolean)
+      .join(' ');
+    if (notice) ctx.enrich.notice(notice);
 
     ctx.log.info('Search completed', { query: echoValue(input.query ?? ''), count: codes.length });
     return { codes };

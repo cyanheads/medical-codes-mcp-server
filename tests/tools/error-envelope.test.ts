@@ -439,6 +439,61 @@ describe('argument rejections', () => {
     expect(textOf(result.content)).toContain('ICD10CM');
   });
 
+  // https://github.com/cyanheads/medical-codes-mcp-server/issues/127
+  it.each([
+    'ICD-10',
+    'LOINC',
+    'CPT',
+    'ICD-9-CM',
+    'HCPCS Level I',
+    'HCPCS Level 2',
+    '   ',
+    123,
+    true,
+    [],
+    {},
+    '__proto__',
+    'constructor',
+    'toString',
+  ])(
+    'rejects invalid system value %j with the canonical enum error on both surfaces',
+    async (system) => {
+      const result = await callWithRawArgs(checkCodeTool, { code: 'E11.9', system });
+      expect(result.isError).toBe(true);
+      const envelope = result.structuredContent as ErrorEnvelope;
+      expect(envelope.error.code).toBe(-32602);
+      expect(envelope.error.data?.reason).toBe('invalid_arguments');
+      for (const accepted of ['ICD10CM', 'ICD10PCS', 'HCPCS', 'RXNORM']) {
+        expect(envelope.error.message).toContain(accepted);
+      }
+      const text = textOf(result.content);
+      expect(text).toContain('ICD10CM');
+      expect(text).toContain('(reason invalid_arguments)');
+    },
+  );
+
+  it.each([
+    ['omitted', {}],
+    ['empty string', { system: '' }],
+    ['null', { system: null }],
+    ['whitespace', { system: '   ' }],
+  ] as const)(
+    'rejects %s system on required medcode_browse_hierarchy on both surfaces',
+    async (_label, args) => {
+      const result = await callWithRawArgs(browseHierarchyTool, args);
+      expect(result.isError).toBe(true);
+      const envelope = result.structuredContent as ErrorEnvelope;
+      expect(envelope.error.code).toBe(-32602);
+      expect(envelope.error.data?.reason).toBe('invalid_arguments');
+      for (const accepted of ['ICD10CM', 'ICD10PCS', 'HCPCS', 'RXNORM']) {
+        expect(envelope.error.message).toContain(accepted);
+      }
+      const text = textOf(result.content);
+      expect(text).toContain('system');
+      expect(text).toContain('(reason invalid_arguments)');
+    },
+  );
+
   // https://github.com/cyanheads/medical-codes-mcp-server/issues/34
   it.each([
     ['a value outside the class types', 'ATC'],

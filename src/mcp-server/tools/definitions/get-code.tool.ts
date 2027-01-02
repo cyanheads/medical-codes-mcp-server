@@ -40,7 +40,7 @@ import {
   type SystemId,
 } from '@/services/code-index/types.js';
 import { literal, renderCodeBlock, renderCodeLine, renderHcpcsDates } from './_render.js';
-import { hcpcsCodeDates, nonBlankString } from './_schema.js';
+import { hcpcsCodeDates, nonBlankString, systemSchema } from './_schema.js';
 
 const SOURCE_URL =
   'https://github.com/cyanheads/medical-codes-mcp-server/blob/main/src/mcp-server/tools/definitions/get-code.tool.ts';
@@ -249,8 +249,7 @@ export const getCodeTool = tool('medcode_get_code', {
       .describe(
         'Codes to decode (1–50). Mixed systems are fine — each is detected independently. An NDC decodes to its RxNorm product: hyphenated as 4-4-2, 5-3-2, 5-4-1, or 5-4-2, or as bare 10/11 digits. An optional NDC label (NDC, NDC: or NDC#) and typographic hyphens are accepted.',
       ),
-    system: z
-      .enum(SYSTEM_IDS)
+    system: systemSchema
       .optional()
       .describe(
         'Force every code to be looked up in this system, which also skips the NDC decode. Omit to auto-detect per code.',

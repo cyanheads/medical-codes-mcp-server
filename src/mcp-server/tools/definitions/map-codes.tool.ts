@@ -37,13 +37,12 @@ import {
   type MapDirection,
   RXCLASS_CLASS_TYPES,
   type RxClassType,
-  SYSTEM_IDS,
   SYSTEM_LABELS,
   type SystemId,
 } from '@/services/code-index/types.js';
 import { encodeNextCursor, resolvePage } from './_pagination.js';
 import { literal, literalAtHeadingEnd, renderHcpcsDates } from './_render.js';
-import { hcpcsCodeDates, nonBlankString } from './_schema.js';
+import { hcpcsCodeDates, nonBlankString, resolveSystemToken, systemSchema } from './_schema.js';
 
 const SOURCE_URL =
   'https://github.com/cyanheads/medical-codes-mcp-server/blob/main/src/mcp-server/tools/definitions/map-codes.tool.ts';
@@ -101,23 +100,6 @@ function inapplicableFields(input: {
   }
   return fields;
 }
-
-/** A system token compared the way callers vary it: case-insensitive, `-` `.` and whitespace dropped. */
-function normalizeSystemToken(value: string): string {
-  return value.toLowerCase().replace(/[-.\s]/g, '');
-}
-
-/**
- * Every bundled system's id and display label, normalized, mapped to the id —
- * so `ICD10CM`, `ICD-10-CM`, and `icd 10 cm` all name ICD10CM. Built from the
- * system enum and labels so a newly bundled system joins it.
- */
-const SYSTEM_TOKENS: ReadonlyMap<string, SystemId> = new Map(
-  SYSTEM_IDS.flatMap((id) => [
-    [normalizeSystemToken(id), id],
-    [normalizeSystemToken(SYSTEM_LABELS[id]), id],
-  ]),
-);
 
 /** A code from each system, for the recovery that shows where a code goes. */
 const EXAMPLE_CODE: Record<SystemId, string> = {
@@ -187,7 +169,7 @@ const CLASS_ID_AS_RXCUI_RECOVERY =
  * wrong direction.
  */
 function classMiss(from: string, svc: CodeIndexService): { message: string; recovery: string } {
-  const named = SYSTEM_TOKENS.get(normalizeSystemToken(from));
+  const named = resolveSystemToken(from);
   if (named)
     return {
       message: `${quoteValue(from)} is a code system, not a class ID.`,
@@ -288,7 +270,7 @@ function sourceMiss(
         : 'Check the HCPCS Level II code with medcode_get_code or find it by description with medcode_search_codes.',
     };
   }
-  const named = SYSTEM_TOKENS.get(normalizeSystemToken(from));
+  const named = resolveSystemToken(from);
   if (named) {
     return {
       message: `${quoteValue(from)} is a code system, not a code.`,
@@ -517,8 +499,7 @@ export const mapCodesTool = tool('medcode_map_codes', {
       .describe(
         'What to map to. Use parents or children for one level and billable_descendants for all billable levels. Choose ndc_to_hcpcs or hcpcs_to_ndc for CMS, name_to_classes, rxcui_to_classes or class_to_rxcuis for RxClass, and the remaining directions for RxNorm.',
       ),
-    system: z
-      .enum(SYSTEM_IDS)
+    system: systemSchema
       .optional()
       .describe(
         'Select a hierarchy system or omit to auto-detect. CMS directions accept only HCPCS. RxNorm and RxClass directions accept only RXNORM.',

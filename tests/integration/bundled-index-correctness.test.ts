@@ -997,7 +997,7 @@ describe('billing-system output, pinned on both surfaces', () => {
     );
   });
 
-  it('search_codes and browse_hierarchy carry conversion addedDate on FY2016+ ICD-10-CM rows and null on baseline rows', async () => {
+  it('search_codes and browse_hierarchy carry conversion addedDate on FY2017+ ICD-10-CM rows and null on FY2016 baseline rows', async () => {
     const search = await runToolContract(searchCodesTool, {
       query: 'type 2 diabetes mellitus without complications',
       system: 'ICD10CM',
@@ -2827,7 +2827,7 @@ describe('rebuilt bundled-index regressions (#117, #118, #120, #121)', () => {
     }
   });
 
-  it('carries full FY2016+ ICD-10 addedDate coverage and DB-driven missing-date notices (#118)', async () => {
+  it('carries full FY2017+ ICD-10 addedDate coverage and DB-driven missing-date notices (#118)', async () => {
     const dateCounts = await bundledRows<{
       system: string;
       eff: number;

@@ -19,10 +19,9 @@ import {
   overlongMessage,
 } from '@/services/code-index/echo.js';
 import { ICD10PCS_CODE_LENGTH, storageCode } from '@/services/code-index/schema.js';
-import { SYSTEM_IDS } from '@/services/code-index/types.js';
 import { encodeNextCursor, resolvePage } from './_pagination.js';
 import { literal, renderCodeLine, renderHcpcsDates, tableRow } from './_render.js';
-import { hcpcsCodeDates, nonBlankString } from './_schema.js';
+import { hcpcsCodeDates, nonBlankString, systemSchema } from './_schema.js';
 
 const SOURCE_URL =
   'https://github.com/cyanheads/medical-codes-mcp-server/blob/main/src/mcp-server/tools/definitions/browse-hierarchy.tool.ts';
@@ -72,7 +71,7 @@ export const browseHierarchyTool = tool('medcode_browse_hierarchy', {
   sourceUrl: SOURCE_URL,
 
   input: z.object({
-    system: z.enum(SYSTEM_IDS).describe('The code system to browse.'),
+    system: systemSchema.describe('The code system to browse.'),
     node: z
       .union([
         z.literal(''),

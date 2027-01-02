@@ -26,9 +26,9 @@ import {
   overlongMessage,
   quoteValue,
 } from '@/services/code-index/echo.js';
-import { SYSTEM_IDS, SYSTEM_LABELS, SYSTEM_TRAITS } from '@/services/code-index/types.js';
+import { SYSTEM_LABELS, SYSTEM_TRAITS } from '@/services/code-index/types.js';
 import { literal } from './_render.js';
-import { lastValidDateSchema, nonBlankString } from './_schema.js';
+import { lastValidDateSchema, nonBlankString, systemSchema } from './_schema.js';
 
 const SOURCE_URL =
   'https://github.com/cyanheads/medical-codes-mcp-server/blob/main/src/mcp-server/tools/definitions/check-code.tool.ts';
@@ -52,8 +52,7 @@ export const checkCodeTool = tool('medcode_check_code', {
     code: nonBlankString('code').describe(
       `The code to validate, with or without dots. Must not be blank or whitespace-only. A value longer than ${ECHO_MAX_CHARS} characters once trimmed is longer than any bundled code, so it is not looked up and fails with unknown_code, which echoes its first ${ECHO_MAX_CHARS} trimmed characters and "…" with its length.`,
     ),
-    system: z
-      .enum(SYSTEM_IDS)
+    system: systemSchema
       .optional()
       .describe("Force the lookup into this system. Omit to auto-detect from the code's shape."),
   }),

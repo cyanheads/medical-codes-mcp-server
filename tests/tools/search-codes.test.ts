@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { encodeNextCursor } from '@/mcp-server/tools/definitions/_pagination.js';
+import { hcpcsCodeDates } from '@/mcp-server/tools/definitions/_schema.js';
 import { mapCodesTool } from '@/mcp-server/tools/definitions/map-codes.tool.js';
 import { searchCodesTool } from '@/mcp-server/tools/definitions/search-codes.tool.js';
 import {
@@ -26,6 +27,18 @@ import {
 } from '@/services/code-index/search-query.js';
 import { readCommonMark } from '../helpers/commonmark.ts';
 import { withIsolatedIndex } from '../helpers/isolated-index.ts';
+
+function seedSqlite(dbPath: string, sql: string) {
+  execFileSync(
+    'bun',
+    [
+      '-e',
+      "import {Database} from 'bun:sqlite'; const db = new Database(process.argv[1]); db.exec(await Bun.stdin.text()); db.close()",
+      dbPath,
+    ],
+    { input: sql },
+  );
+}
 
 const dir = mkdtempSync(join(tmpdir(), 'medcode-search-'));
 const file = join(dir, 'index.db');
@@ -59,6 +72,10 @@ beforeAll(async () => {
       ('ICD10CM','B25','Strain CNCM I-1079 culture',NULL,'B',NULL,NULL,1),
       ('ICD10CM','B27','Unrelated entry for inclusion tests',NULL,'B',NULL,NULL,1),
       ('ICD10CM','B28','Hypertensive pregnancy disorder',NULL,'B',NULL,NULL,1),
+      ('ICD10CM','B29','Coalworker''s pneumoconiosis',NULL,'B',NULL,NULL,1),
+      ('ICD10CM','B30','Farmer''s lung',NULL,'B',NULL,NULL,1),
+      ('ICD10CM','B31','Graves'' disease',NULL,'B',NULL,NULL,1),
+      ('ICD10CM','B32','Rock ''n roll disorder',NULL,'B',NULL,NULL,1),
       ('ICD10CM','E11','Metabolic syndrome',NULL,'B',NULL,NULL,0),
       ('HCPCS','G9134','Oncology; disease status; non-hodgkin''s lymphoma, stage iii or iv at diagnosis',NULL,'G',NULL,NULL,0),
       ('HCPCS','Q5107','Injection, biosimilar, 10 mg','Inj mvasi 10 mg','Q',NULL,NULL,0),
@@ -70,7 +87,12 @@ beforeAll(async () => {
       ('RXNORM','4','Lipitor',NULL,'BN',NULL,NULL,0),
       ('RXNORM','5','Amoxicillin / Clavulanate',NULL,'MIN',NULL,NULL,0),
       ('RXNORM','6','Amoxicillin / Clavulanate 20 MG/ML',NULL,'SCD',NULL,NULL,0),
-      ('RXNORM','7','Drug 20 MG/ML / Other 10 MG/ML [Brand 20/10]',NULL,'SBD',NULL,NULL,0);
+      ('RXNORM','7','Drug 20 MG/ML / Other 10 MG/ML [Brand 20/10]',NULL,'SBD',NULL,NULL,0),
+      ('RXNORM','8','Riboflavin 5''-phosphate',NULL,'IN',NULL,NULL,0),
+      ('RXNORM','9','SARS-CoV-2 vaccine, mRNA (JN.1)',NULL,'SCD',NULL,NULL,0),
+      ('RXNORM','10','SARS-CoV-2 vaccine, mRNA (LP.8.1)',NULL,'SCD',NULL,NULL,0),
+      ('RXNORM','11','Experimental reagent (LP.80)',NULL,'IN',NULL,NULL,0),
+      ('RXNORM','12','Experimental compound codeJN.1',NULL,'IN',NULL,NULL,0);
     INSERT INTO ndc_map VALUES ('00002015201','4');
     INSERT INTO rxnorm_rel VALUES ('6','has_ingredient','5','MIN');
     INSERT INTO codes_fts SELECT system,code,short_desc,long_desc FROM codes;
@@ -82,17 +104,11 @@ beforeAll(async () => {
       ('B27','Service code 11 note'),('B27','Strain CNCM I-1079 note'),
       ('B27','Documented stage 3b finding'),('B27','Deracoxib 12 mg note'),
       ('B27','Pd-103 implant note'),('B27','Pd, 1 mg note'),
+      ('B27','Maltworker''s lung'),('B27','Condition classifiable to KP.2'),
+      ('B27','Condition classifiable to C7A.092'),
       ('B28','Direct I10 reference');
   `;
-  execFileSync(
-    'bun',
-    [
-      '-e',
-      "import {Database} from 'bun:sqlite'; const db = new Database(process.argv[1]); db.exec(await Bun.stdin.text()); db.close()",
-      file,
-    ],
-    { input: sql },
-  );
+  seedSqlite(file, sql);
   vi.stubEnv('MEDCODE_DB_PATH', file);
   await initCodeIndexService();
 });
@@ -145,6 +161,23 @@ it('keeps punctuation inside quantities and preserves meaningful short words', (
   );
   expect(tokenizeQuery('THE the')).toEqual(['the']);
   expect(tokenizeQuery('... & / + ®')).toEqual([]);
+});
+
+it('preserves leading and internal apostrophes, decimals, and internal dots in tokenizeQuery', () => {
+  expect(tokenizeQuery("rock 'n roll alzheimer's. 2.5 .5 .5mg e11.9 u.s. 1,000 5%")).toEqual([
+    'rock',
+    "'n",
+    'roll',
+    "alzheimer's",
+    '2.5',
+    '.5',
+    '.5mg',
+    'e11.9',
+    'u.s',
+    '1,000',
+    '5%',
+  ]);
+  expect(tokenizeQuery(".'n ...5. alzheimer’s")).toEqual(["'n", '.5', "alzheimer's"]);
 });
 
 it('applies the first thousand distinct joined strengths across all tiers', () => {
@@ -334,9 +367,11 @@ it('matches bare-titled eponyms from joined s and apostrophe s without mid-word 
   const wilson = await search({ query: 'wilsons disease' });
   expect(wilson.ids).toEqual(['B13', 'B14']);
   expect(wilson.data.codes[1]?.matchedTerm).toBe('Kimmelstiel-Wilson disease');
-  // Ordinary plurals do not match singular titles, and short stems never match mid-word.
+  // Ordinary plurals do not match singular titles; possessive 's uses plain LIKE for compounds (#123),
+  // matching explicit 's while bare eponym stems keep word boundaries above.
   expect((await search({ query: 'burns' })).ids).toEqual([]);
-  expect((await search({ query: 'retts' })).ids).toEqual([]);
+  expect((await search({ query: 'retts' })).ids).toEqual(['B16']);
+  expect((await search({ query: "rett's" })).ids).toEqual(['B16']);
   for (const word of [
     'burns',
     'fractures',
@@ -556,15 +591,7 @@ it('adapts missing-date notices to a custom DB whose bundled systems carry no da
           VALUES ('ICD10CM','E119','Type 2 diabetes without complications',NULL,'E',NULL,NULL,1);
         INSERT INTO codes_fts SELECT system,code,short_desc,long_desc FROM codes;
       `;
-      execFileSync(
-        'bun',
-        [
-          '-e',
-          "import {Database} from 'bun:sqlite'; const db = new Database(process.argv[1]); db.exec(await Bun.stdin.text()); db.close()",
-          customDb,
-        ],
-        { input: customSql },
-      );
+      seedSqlite(customDb, customSql);
     },
     async () => {
       const toolMod = await import('@/mcp-server/tools/definitions/search-codes.tool.js');
@@ -600,4 +627,264 @@ it('adapts missing-date notices to a custom DB whose bundled systems carry no da
       );
     },
   );
+});
+
+it('matches compound possessives and strips trailing apostrophes alongside trailing periods (#123)', async () => {
+  expect(
+    tokenizeQuery(
+      "farmers' farmers’ farmers'. farmers.' coal workers'. hodgkins' alzheimer's' alzheimer's. 'n 'n' .5' ..5.' covid19'. 500mg'. ''' .'. '.",
+    ),
+  ).toEqual([
+    'farmers',
+    'coal',
+    'workers',
+    'hodgkins',
+    "alzheimer's",
+    "'n",
+    '.5',
+    'covid19',
+    '500mg',
+  ]);
+  expect(tokenizeQuery("diabetes the'")).toEqual(['diabetes']);
+  expect(tokenizeQuery("the' the")).toEqual(['the']);
+  expect(tokenizeQuery(`farmers${".'".repeat(50_000)}`)).toEqual(['farmers']);
+  expect(tokenizeQuery(`${'.'.repeat(50_000)}5${"'.".repeat(50_000)}`)).toEqual(['.5']);
+
+  // Compound possessives in Tier 1 (title) and Tier 3 (cm_terms).
+  for (const query of [
+    'coal workers pneumoconiosis',
+    "coal workers' pneumoconiosis",
+    'coal workers’. pneumoconiosis',
+    "coal workers'. pneumoconiosis",
+    "coal workers.' pneumoconiosis",
+  ]) {
+    expect((await search({ query })).ids, query).toEqual(['B29']);
+  }
+  for (const query of ['malt workers lung', "malt workers' lung", "malt workers'. lung"]) {
+    const res = await search({ query });
+    expect(res.ids, query).toEqual(['B27']);
+    expect(res.data.codes[0]?.matchedTerm, query).toBe("Maltworker's lung");
+  }
+
+  // Plural possessives and bare eponyms with trailing apostrophes / combined punctuation.
+  for (const query of ["farmers' lung", 'farmers’ lung', "farmers'. lung", "farmers.' lung"]) {
+    expect((await search({ query })).ids, query).toEqual(['B30']);
+  }
+  for (const query of ["hodgkins' lymphoma", "hodgkins'. lymphoma", "hodgkins.' lymphoma"]) {
+    expect((await search({ query })).ids, query).toEqual(['B10', 'G9134']);
+  }
+
+  // Existing trailing-apostrophe, prime, and leading-apostrophe titles keep matching.
+  expect((await search({ query: "graves' disease" })).ids).toEqual(['B31']);
+  expect((await search({ query: "riboflavin 5'-phosphate" })).ids).toEqual(['8']);
+  expect((await search({ query: "rock 'n roll" })).ids).toEqual(['B32']);
+});
+
+it('matches dotted numbered variants while keeping left alphanumeric and right digit boundaries (#124)', async () => {
+  // Joined numbered forms enforce left alphanumeric and right digit boundaries, dropping codeJN.1 (12) and LP.80 (11).
+  for (const query of ['jn1', 'jn1.', 'sars vaccine jn1', 'sars vaccine jn1.']) {
+    expect((await search({ query })).ids, query).toEqual(['9']);
+  }
+  expect((await search({ query: 'jn.1' })).ids).toEqual(['9', '12']);
+  for (const query of ['lp8', 'lp8.']) {
+    expect((await search({ query })).ids, query).toEqual(['10']);
+  }
+  // Literal "lp.8" uses FTS prefix ("lp.8"*) without the numbered right-digit guard, matching both LP.80 and LP.8.1.
+  expect((await search({ query: 'lp.8' })).ids).toEqual(['11', '10']);
+  for (const query of ['kp2', 'kp2.', 'kp.2']) {
+    const res = await search({ query });
+    expect(res.ids, query).toEqual(['B27']);
+    expect(res.data.codes[0]?.matchedTerm, query).toBe('Condition classifiable to KP.2');
+  }
+  // Left alphanumeric boundary still blocks C7A.092 for "a0".
+  expect((await search({ query: 'a0' })).ids).toEqual([]);
+});
+
+it('emits pasted-code and NDC pointers on non-empty pages unless the pasted code is returned (#125)', async () => {
+  await withIsolatedIndex(
+    'medcode-pasted-nonempty-',
+    (_customDir, customDb) => {
+      const customSql = `${SCHEMA_SQL}
+        INSERT INTO build_meta(system, release_id, effective_start, effective_end, built_at)
+          VALUES
+            ('ICD10CM','ICD-10-CM FY2025','2024-10-01','2025-09-30','2024-10-01'),
+            ('ICD10PCS','ICD-10-PCS FY2027','2026-10-01','2027-09-30','2026-10-01'),
+            ('HCPCS','HCPCS 2027','2027-01-01','2027-03-31','2027-01-01'),
+            ('RXNORM','RxNorm','2026-12-01',NULL,'2026-12-01');
+        INSERT INTO codes(system, code, long_desc, short_desc, chapter, effective, terminated, billable)
+        VALUES
+          ('ICD10CM','I10','Essential hypertension',NULL,'I',NULL,NULL,1),
+          ('ICD10CM','O100','Pre-existing essential hypertension complicating pregnancy',NULL,'O','20260101',NULL,0),
+          ('ICD10CM','B20','Human immunodeficiency virus disease',NULL,'B',NULL,NULL,1),
+          ('ICD10PCS','B20','Imaging, Heart, Plain Radiography',NULL,'B',NULL,NULL,0),
+          ('ICD10CM','Z830','Family history of human immunodeficiency virus',NULL,'Z',NULL,NULL,1),
+          ('ICD10CM','B34','Viral infection citing B34',NULL,'B',NULL,NULL,0),
+          ('ICD10PCS','B34','Imaging table',NULL,'B',NULL,NULL,0),
+          ('ICD10CM','H1001','Mucopurulent conjunctivitis',NULL,'H',NULL,NULL,0),
+          ('HCPCS','H1001','Prenatal care, at-risk assessment',NULL,'H','20260101',NULL,1),
+          ('HCPCS','H1005','Prenatal care, at-risk enhanced service package (includes H1001-H1004)',NULL,'H','20260101',NULL,1),
+          ('ICD10CM','H1002','Other conjunctivitis',NULL,'H',NULL,NULL,0),
+          ('HCPCS','H1002','Prenatal care referencing H1002',NULL,'H','20260101',NULL,1),
+          ('ICD10CM','U07','Emergency use of U07',NULL,'U',NULL,NULL,0),
+          ('ICD10CM','Z99','Sequelae referencing U07',NULL,'Z',NULL,NULL,0),
+          ('ICD10CM','Y368','War operations involving Y36.8 and Y368',NULL,'Y',NULL,NULL,0),
+          ('HCPCS','G2212','Prolonged office service beyond G2212 threshold',NULL,'G','20260101',NULL,1),
+          ('HCPCS','G2213','Subsequent prolonged office service referencing G2212 threshold',NULL,'G','20260101',NULL,1),
+          ('HCPCS','MG','Critical care order modifier',NULL,'MODIFIER','20260101',NULL,0),
+          ('HCPCS','G9001','Package referencing 00002015201',NULL,'G','20260101',NULL,1),
+          ('RXNORM','4','Lipitor referencing 00002015202',NULL,'BN',NULL,NULL,0),
+          ('RXNORM','20','Metformin 500 MG tablet',NULL,'SCD',NULL,NULL,0);
+        INSERT INTO ndc_map VALUES ('00002015201','4'),('00002015202','4');
+        INSERT INTO codes_fts SELECT system,code,short_desc,long_desc FROM codes;
+        CREATE VIRTUAL TABLE IF NOT EXISTS cm_terms USING fts5(code UNINDEXED, term, tokenize='unicode61');
+        INSERT INTO cm_terms VALUES
+          ('O100','Any condition in I10'),
+          ('Z830','Conditions classifiable to B20');
+      `;
+      seedSqlite(customDb, customSql);
+    },
+    async () => {
+      const toolMod = await import('@/mcp-server/tools/definitions/search-codes.tool.js');
+      const run = async (args: Record<string, unknown>) => {
+        const res = await runToolContract(toolMod.searchCodesTool, args as never);
+        expect(res.isError).toBeFalsy();
+        const data = res.structuredContent as {
+          codes: { system: string; code: string }[];
+          nextCursor?: string;
+          notice?: string;
+          truncated: boolean;
+        };
+        const text = readCommonMark(
+          res.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n'),
+        );
+        if (data.notice) {
+          expect(text).toContain(data.notice);
+          expect(data.notice).not.toContain('  ');
+          expect(data.notice).not.toContain('`');
+        }
+        return { data, text };
+      };
+
+      const expiry =
+        'ICD-10-CM FY2025 ended on 2025-09-30. Check a newer release for changes after that date.';
+
+      // Pasted single-system code returning another code: exact, lowercase, trailing dot, whitespace.
+      for (const [query, label] of [
+        ['I10', 'I10'],
+        ['i10', 'i10'],
+        ['I10.', 'I10.'],
+        ['  I10  ', 'I10'],
+      ] as const) {
+        const { data } = await run({ query });
+        expect(data.codes.map((c) => c.code)).toEqual(['O10.0']);
+        expect(data.notice).toBe(
+          `"${label}" is a code in ICD10CM. Use medcode_get_code to decode it. ${expiry}`,
+        );
+      }
+
+      // Notice composition order: code pointer -> dateNotice.partialExcluded -> expiry.
+      const composed = await run({ query: 'I10', addedSince: '2026-01-01' });
+      expect(composed.data.codes.map((c) => c.code)).toEqual(['O10.0']);
+      expect(composed.data.notice).toBe(
+        `"I10" is a code in ICD10CM. Use medcode_get_code to decode it. ICD-10-PCS and RxNorm do not carry addition dates (addedDate) in this index and are excluded by addedSince. ${expiry}`,
+      );
+
+      // alsoIn (CM + PCS) and ambiguous (CM + HCPCS) multi-system guidance.
+      const b20 = await run({ query: 'B20' });
+      expect(b20.data.codes.map((c) => c.code)).toEqual(['Z83.0']);
+      expect(b20.data.notice).toBe(
+        `"B20" is a code in ICD10CM and ICD10PCS. Use medcode_get_code to decode it. ${expiry}`,
+      );
+      const h1001 = await run({ query: 'H1001' });
+      expect(h1001.data.codes.map((c) => c.code)).toEqual(['H1005']);
+      expect(h1001.data.notice).toBe(
+        `"H1001" is a code in ICD10CM and HCPCS. Use medcode_get_code to decode it. Pass one of them as system. ${expiry}`,
+      );
+
+      // Self-match suppression across exact, lowercase, trailing dot, undotted CM, alsoIn, and ambiguous.
+      for (const query of ['U07', 'u07', 'U07.', 'Y36.8', 'Y368', 'G2212', 'B34', 'H1002']) {
+        const { data } = await run({ query });
+        expect(data.codes.length, query).toBeGreaterThan(0);
+        expect(data.notice ?? '', query).not.toContain('medcode_get_code');
+      }
+
+      // Mapped NDC on non-empty page: emits pointer when mapped RXCUI is absent, suppresses when present.
+      const ndcMiss = await run({ query: '00002015201' });
+      expect(ndcMiss.data.codes.map((c) => c.code)).toEqual(['G9001']);
+      expect(ndcMiss.data.notice).toBe(
+        `"00002015201" is a mapped NDC. Use medcode_get_code and omit system to decode it. ${expiry}`,
+      );
+      const ndcSelf = await run({ query: '00002015202' });
+      expect(ndcSelf.data.codes.map((c) => c.code)).toEqual(['4']);
+      expect(ndcSelf.data.notice ?? '').not.toContain('medcode_get_code');
+
+      // Pagination boundaries: shorter title Z99 ranks on page 1 (self-hit absent -> pointer emitted),
+      // U07 lands on page 2 (self-hit present -> pointer suppressed), and past-end keeps its own notice.
+      const p1 = await run({ query: 'U07', limit: 1 });
+      expect(p1.data.codes.map((c) => c.code)).toEqual(['Z99']);
+      expect(p1.data.truncated).toBe(true);
+      expect(p1.data.notice).toBe(
+        `"U07" is a code in ICD10CM. Use medcode_get_code to decode it. ${expiry}`,
+      );
+      const p2 = await run({ query: 'U07', limit: 1, cursor: p1.data.nextCursor });
+      expect(p2.data.codes.map((c) => c.code)).toEqual(['U07']);
+      expect(p2.data.truncated).toBe(false);
+      expect(p2.data.notice ?? '').not.toContain('medcode_get_code');
+      const past = await run({
+        query: 'U07',
+        limit: 1,
+        cursor: encodeNextCursor({ offset: 5, limit: 1 }),
+      });
+      expect(past.data.codes).toEqual([]);
+      expect(past.data.notice).toContain('past the last result');
+      expect(past.data.notice).not.toContain('medcode_get_code');
+
+      // Explicit system on non-empty pages suppresses pointers outside the requested system
+      // (codes and NDCs alike) while keeping matching-system and empty-page pointers intact.
+      const mgRx = await run({ query: 'mg', system: 'RXNORM' });
+      expect(mgRx.data.codes.map((c) => c.code)).toEqual(['20']);
+      expect(mgRx.data.notice ?? '').not.toContain('medcode_get_code');
+      const ndcHcpcs = await run({ query: '00002015201', system: 'HCPCS' });
+      expect(ndcHcpcs.data.codes.map((c) => c.code)).toEqual(['G9001']);
+      expect(ndcHcpcs.data.notice ?? '').not.toContain('medcode_get_code');
+      const emptyCross = await run({ query: 'I10', system: 'HCPCS' });
+      expect(emptyCross.data.codes).toEqual([]);
+      expect(emptyCross.data.notice).toBe(
+        'No codes matched "I10" in HCPCS. "I10" is a code in ICD10CM. Use medcode_get_code to decode it.',
+      );
+
+      // Page 2+ suppresses non-empty pointers so paginating past a page-1 self-match never flips on.
+      const gP1 = await run({ query: 'G2212', limit: 1 });
+      expect(gP1.data.codes.map((c) => c.code)).toEqual(['G2212']);
+      expect(gP1.data.truncated).toBe(true);
+      expect(gP1.data.notice ?? '').not.toContain('medcode_get_code');
+      const gP2 = await run({ query: 'G2212', limit: 1, cursor: gP1.data.nextCursor });
+      expect(gP2.data.codes.map((c) => c.code)).toEqual(['G2213']);
+      expect(gP2.data.notice ?? '').not.toContain('medcode_get_code');
+
+      // #125 + #127 combined: display label folds to ICD10CM on a pasted-code search.
+      const labeledI10 = await run({ query: 'I10', system: 'ICD-10-CM' });
+      const canonicalI10 = await run({ query: 'I10', system: 'ICD10CM' });
+      expect(labeledI10.data).toEqual(canonicalI10.data);
+      expect(labeledI10.text).toBe(canonicalI10.text);
+      expect(labeledI10.data.notice).toBe(
+        `"I10" is a code in ICD10CM. Use medcode_get_code to decode it. ${expiry}`,
+      );
+    },
+  );
+});
+
+// https://github.com/cyanheads/medical-codes-mcp-server/issues/126
+it('describes ICD-10 addedDate and addedSince as FY2017+ (October 1, 2016 onward) with FY2016 baseline codes', () => {
+  const addedDateDesc = hcpcsCodeDates.addedDate.description ?? '';
+  const addedSinceDesc = searchCodesTool.input.shape.addedSince.description ?? '';
+  for (const [label, desc] of [
+    ['hcpcsCodeDates.addedDate', addedDateDesc],
+    ['searchCodesTool.input.addedSince', addedSinceDesc],
+  ] as const) {
+    expect(desc, label).toContain('FY2017+ (October 1, 2016 onward)');
+    expect(desc, label).toContain('FY2016 baseline codes');
+    expect(desc, label).not.toContain('FY2016+');
+    expect(desc, label).not.toContain('pre-FY2016');
+  }
 });

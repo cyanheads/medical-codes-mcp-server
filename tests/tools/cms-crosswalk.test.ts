@@ -218,3 +218,23 @@ it('rejects irrelevant fields, unknown packages, excluded CPT and invalid codes'
     if (from !== 'bad') expect(text).toContain('not in the CMS crosswalk');
   }
 });
+
+// https://github.com/cyanheads/medical-codes-mcp-server/issues/127
+it('folds HCPCS Level II and rejects folded ICD-10-CM as field_not_applicable on CMS directions', async () => {
+  const canonicalNdc = await map('55513-0002-04');
+  const labeledNdc = await map('55513-0002-04', { system: 'HCPCS Level II' });
+  expect(labeledNdc).toEqual(canonicalNdc);
+
+  const canonicalHcpcs = await map('J0881', { direction: 'hcpcs_to_ndc' });
+  const labeledHcpcs = await map('J0881', {
+    direction: 'hcpcs_to_ndc',
+    system: 'HCPCS Level II',
+  });
+  expect(labeledHcpcs).toEqual(canonicalHcpcs);
+
+  const mismatched = await map('55513-0002-04', { system: 'ICD-10-CM' });
+  expect(mismatched.data).toMatchObject({
+    error: { data: { reason: 'field_not_applicable' } },
+  });
+  expect(mismatched.text).toContain('field_not_applicable');
+});
